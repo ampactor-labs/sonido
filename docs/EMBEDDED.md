@@ -177,6 +177,7 @@ All 6 knobs use uniform `blocking_read()` polling in a 100 Hz Embassy task (`hot
 | `audio.rs` | SAI1 + DMA codec driver: `AudioPeripherals`, `Interface<Idle/Running>` | Embassy |
 | `rcc.rs` | `ClockProfile`, `rcc_config()`, `cycles_per_block()` | Embassy |
 | `sdram.rs` | `init_sdram!`, `configure_mpu()`, `enable_dcache()`, `SDRAM_SIZE` | `stm32-fmc` |
+| `bootloader.rs` | `enter_daisy_bootloader()`: writes the Daisy bootloader's stay-in-DFU word (`INFINITE_TIMEOUT`) to backup SRAM past the D-cache and resets (used by `sonido_pedal` and `grid_pedal`) | `cortex-m` |
 | `adc.rs`, `led.rs` | CPU temperature sensor enable; `UserLed` (PC7) | Embassy |
 | `qspi_flash.rs` | `QspiFlash` (IS25LP064A / W25Q64): reads anywhere, a page (256 B) at a time with a yield between pages; `write_sector()` erases, programs and verifies a 4 KB sector, only inside the rig bank (`PATCH_BANK_ADDR`, `PATCH_SLOT_COUNT` = 15, `patch_slot_addr()`, `STATE_SECTOR_ADDR`) | Embassy |
 | `patch_loader.rs` | `make_effect()` (through `EffectRegistry::create`), `load_patch()` (read + decode a bank slot), `check_rig()` (the pedal's CPU/memory/structure rule), `error_blink_code()` (feature `platform`) | `sonido-patch`, `sonido-platform` (cycle_table) |
@@ -1481,6 +1482,8 @@ dfu-util -a 0 -s 0x90040000:leave -D my_example.bin
 | `lsusb` shows nothing in DFU mode | Missing udev rule | See Prerequisites |
 | "Invalid DFU suffix signature" warning | `cargo objcopy` raw binary has no DFU metadata | Benign; ignore it |
 | "Error during download get_status" | `:leave` flag resets device out of DFU | Normal; the flash succeeded |
+| `sonido pedal update` (no `.bin`) or the both-footswitch gesture gives only 2.5 s of DFU | Firmware v0.2.0 or older: its stay-in-DFU word stayed in the D-cache | Flash with `sonido pedal update fw.bin`, which catches the window; newer firmware waits |
+| `dfu-util -U` reads back bytes unlike the image | The Daisy bootloader (v6.4) returns the same 4 KB whatever address is asked for: it can't read flash back | Check the firmware with `sonido pedal info` (its version, from `git describe`) |
 | SOS blink pattern (3 short, 3 long, 3 short) | Invalid binary in QSPI | Use `--release` (debug too large for 480 KB SRAM) |
 | No `/dev/ttyACM*` after bench flash | USB re-enumeration delay | Wait 2-3s, check `dmesg \| tail`, replug USB |
 | SAI overrun error with SDRAM + audio | D-cache or heavy init racing DMA start-up | See [D-Cache Timing](#d-cache-timing) |
@@ -1561,7 +1564,8 @@ unsafe { HEAP.init(sdram_ptr as usize, sonido_daisy::sdram::SDRAM_SIZE); }
 
 The macro configures MPU Region 0 at `0xC000_0000` (64 MB, write-back cacheable),
 MPU Region 1 at `0x3000_0000` (512 KB covering D2 SRAM, non-cacheable for DMA
-buffers), enables I-cache, sets up all 54 FMC GPIO pins, and runs the
+buffers), MPU Region 2 at `0x3880_0000` (the 4 KB backup SRAM, non-cacheable, where
+the Daisy bootloader reads its boot word; libDaisy maps it the same way), enables I-cache, sets up all 54 FMC GPIO pins, and runs the
 AS4C16M32MSA-6 power-up sequence.
 
 ### D-Cache Timing
@@ -1709,10 +1713,19 @@ Pins come from the `hothouse_pins!` macro; the `ControlId` indices are the ones
 The C++ HothouseExamples enter DFU when FOOTSWITCH_1 is held for 2 seconds
 (`CheckResetToBootloader()`). `sonido_pedal.rs` keeps the bootloader off the
 footswitches during play: hold both footswitches while powering on, or send the
-USB rig link's `Bootloader` request (`sonido pedal update`). It writes the
-bootloader's infinite-timeout magic to backup SRAM and resets, so the bootloader
-stays in DFU mode. After the first flash, you do not need to open the enclosure.
-The other examples have no shortcut.
+USB rig link's `Bootloader` request (`sonido pedal update`). `grid_pedal.rs` takes
+the same power-on gesture (`sonido_patch::controls::power_on`). Both call
+`sonido_daisy::bootloader::enter_daisy_bootloader()`, which writes the
+bootloader's infinite-timeout word to backup SRAM and resets, so the bootloader
+stays in DFU mode until firmware is flashed. After the first flash, you do not
+need to open the enclosure. The other examples have no shortcut: from them, power
+the pedal off and on (or press RESET) and flash in the bootloader's 2.5 s window.
+
+The word must reach the SRAM, not the D-cache: with backup SRAM cacheable (the
+Cortex-M7 default map) the reset discards it, and the bootloader gives only its
+2.5 s window. Firmware up to v0.2.0 had that bug; MPU Region 2 and a cache-line
+clean in `enter_daisy_bootloader()` fix it (verified on hardware 2026-11-26: the
+bootloader still waiting after 15 s).
 
 ### Toggle Reading
 

@@ -50,9 +50,11 @@ pub const SDRAM_BASE: usize = 0xC000_0000;
 
 /// Configures the MPU for cacheable SDRAM access and enables I-cache.
 ///
-/// Sets two MPU regions:
+/// Sets three MPU regions:
 /// - **Region 0**: SDRAM at [`SDRAM_BASE`] (0xC000_0000), 64 MB, cacheable write-back
 /// - **Region 1**: D2 SRAM at 0x3000_0000, 512 KB, non-cacheable (protects DMA buffers)
+/// - **Region 2**: backup SRAM at [`BACKUP_SRAM_BASE`](crate::bootloader::BACKUP_SRAM_BASE)
+///   (0x3880_0000), 4 KB, non-cacheable (the Daisy bootloader's boot word)
 ///
 /// Enables the Cortex-M7 I-cache (~3x instruction fetch speedup).
 ///
@@ -125,6 +127,24 @@ pub fn configure_mpu(mpu: &mut MPU, scb: &mut SCB) {
             (REGION_FULL_ACCESS << 24)
                 | TEX_NORMAL_NON_CACHEABLE
                 | (D2_SRAM_SIZE_BITS << 1)
+                | REGION_ENABLE,
+        );
+    }
+
+    // ── Region 2: backup SRAM (4 KB, non-cacheable) ──
+    // The Daisy bootloader reads its boot word here after a reset
+    // (`bootloader::enter_daisy_bootloader`). Cached, a store would stay in the
+    // D-cache and the reset would discard it. libDaisy's `ConfigureMpu` maps
+    // this region the same way.
+    const BACKUP_SRAM_SIZE_BITS: u32 = 11; // 2^(11+1) = 4 KB
+
+    unsafe {
+        mpu.rnr.write(2);
+        mpu.rbar.write(crate::bootloader::BACKUP_SRAM_BASE as u32);
+        mpu.rasr.write(
+            (REGION_FULL_ACCESS << 24)
+                | TEX_NORMAL_NON_CACHEABLE
+                | (BACKUP_SRAM_SIZE_BITS << 1)
                 | REGION_ENABLE,
         );
     }

@@ -116,8 +116,14 @@ jobs:
         with:
           workspaces: crates/sonido-daisy -> target
 
-      - name: Clippy
-        run: cargo clippy --release --features alloc,platform --lib --example sonido_pedal
+      - name: Clippy (library and every firmware example)
+        run: cargo clippy --release --features alloc,platform --lib --examples
+
+      # The crate sits outside the workspace, so the workspace doc job skips it.
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --features alloc,platform
 
       - name: Build sonido_pedal.bin
         run: |

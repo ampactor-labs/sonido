@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The pedal's bootloader request now holds**: `sonido pedal update` and holding both footswitches at power-on left the Daisy bootloader in DFU for only its usual 2.5 s, because the stay-in-DFU word went into the D-cache and the reset discarded it. `configure_mpu` now maps backup SRAM non-cacheable (MPU Region 2, as libDaisy does), and `sonido_daisy::bootloader::enter_daisy_bootloader()` cleans the word's cache line before the reset. The bootloader now waits until firmware is flashed.
+
+### Changed
+- **`grid_pedal` takes the pedal's power-on gesture**: hold both footswitches while plugging it in to start the bootloader for a firmware update, through the same `enter_daisy_bootloader()` as `sonido_pedal`.
+- **CI lints every firmware example** (`cargo clippy --examples` in `crates/sonido-daisy`), not only `sonido_pedal`; this caught a duplicated branch in `grid_pedal`'s LED code.
+
 ## [0.2.0] - 2026-10-29
 
 ### Added

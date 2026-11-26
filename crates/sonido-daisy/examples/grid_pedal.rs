@@ -40,7 +40,9 @@
 //! A footswitch types its letter once per press, after it has been down for
 //! about 30 ms. Holding it down types nothing more. The toggle's new position
 //! counts after the toggle has rested there for about 30 ms. Plugging the
-//! pedal in types nothing, whatever positions the controls are in.
+//! pedal in types nothing, whatever positions the controls are in, except
+//! that holding both footswitches while plugging it in starts the bootloader
+//! instead (below).
 //!
 //! The two LEDs show the reading. LED 1 blinks once every two seconds while
 //! the frequency is within 0.036 Hz of 60 Hz. It blinks faster as the
@@ -54,13 +56,17 @@
 //!   cargo objcopy --example grid_pedal --release -- -O binary -R .sram1_bss grid_pedal.bin
 //!   dfu-util -a 0 -s 0x90040000:leave -D grid_pedal.bin
 //!
-//! `dfu-util` writes the firmware through the Daisy bootloader, which listens
-//! for only 2.5 seconds after a reset. Press RESET on the Seed, and start
-//! `dfu-util` while the Seed's LED pulses. To make the bootloader wait longer,
-//! press BOOT while the LED pulses. Do not hold BOOT while you press RESET:
-//! that starts the chip's built-in bootloader instead, and it cannot write to
-//! the flash memory that holds this firmware. `docs/EMBEDDED.md` explains the
-//! bootloader in full.
+//! `dfu-util` writes the firmware through the Daisy bootloader. To reach it
+//! without opening the pedal, hold both footswitches while plugging the pedal
+//! in, as on the sonido pedal, and keep them down for about three seconds,
+//! until this firmware starts after the bootloader's own 2.5 s: the pedal
+//! restarts into the bootloader, which then waits until firmware is flashed
+//! (`sonido pedal update <file>.bin` also flashes it then). Otherwise the
+//! bootloader listens for only 2.5 seconds after a reset: press RESET on the
+//! Seed, and start `dfu-util` while the Seed's LED pulses. Do not hold BOOT
+//! while you press RESET: that starts the chip's built-in bootloader instead,
+//! and it cannot write to the flash memory that holds this firmware.
+//! `docs/EMBEDDED.md` explains the bootloader in full.
 //!
 //! To read the lines, run `./run.sh pedal /dev/ttyACM0` in the HUM repository,
 //! or run `cat /dev/ttyACM0`.
@@ -87,11 +93,13 @@ use panic_probe as _;
 use static_cell::StaticCell;
 
 use sonido_core::grid::GridEar;
+use sonido_daisy::bootloader::enter_daisy_bootloader;
 use sonido_daisy::controls::HothouseBuffer;
 use sonido_daisy::hothouse::{POLL_INTERVAL_MS, hothouse_control_task};
 use sonido_daisy::{
     BLOCK_SIZE, BufWriter, ClockProfile, SAMPLE_RATE, heartbeat, led::UserLed, u24_to_f32, usb_task,
 };
+use sonido_patch::controls::{PowerOn, power_on};
 
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
@@ -397,6 +405,13 @@ async fn main(spawner: Spawner) {
         .spawn(hothouse_control_task(ctrl, &CONTROLS))
         .unwrap();
 
+    // Both footswitches held at power-on: the Daisy bootloader, waiting in DFU
+    // for a firmware update, the same gesture as on the sonido pedal.
+    Timer::after_millis(3 * POLL_INTERVAL_MS).await;
+    if power_on(CONTROLS.read_footswitch(0), CONTROLS.read_footswitch(1)) == PowerOn::Bootloader {
+        enter_daisy_bootloader();
+    }
+
     let driver = Driver::new_fs(
         p.USB_OTG_FS,
         Irqs,
@@ -498,13 +513,8 @@ async fn main(spawner: Spawner) {
                 if phase >= 1.0 {
                     phase -= 1.0;
                 }
-                let breathe = if lost {
-                    1.0
-                } else if phase < 0.5 {
-                    1.0
-                } else {
-                    0.0
-                };
+                // Lit through the first half of each blink, and while the hum is lost.
+                let breathe = if lost || phase < 0.5 { 1.0 } else { 0.0 };
                 CONTROLS.write_led(0, breathe);
                 CONTROLS.write_led(1, if lost || event { 1.0 } else { 0.0 });
             })

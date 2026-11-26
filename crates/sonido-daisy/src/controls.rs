@@ -172,10 +172,11 @@ impl<const KNOBS: usize, const TOGGLES: usize, const FOOTSWITCHES: usize, const 
 
     /// Writes a pre-normalized knob value (0.0–1.0).
     ///
-    /// The stored value follows the reading with [`KNOB_HYSTERESIS`], so
-    /// jitter never reaches the parameters; the ends of travel snap to exactly
-    /// 0.0 and 1.0. (An IIR filter was tried before and removed: it added
-    /// 460 ms of lag. Hysteresis adds none.)
+    /// The stored value follows the reading through a hysteresis band
+    /// (`KNOB_HYSTERESIS`, 0.15% of travel), so jitter never reaches the
+    /// parameters; the ends of travel snap to exactly 0.0 and 1.0. (An IIR
+    /// filter was tried before and removed: it added 460 ms of lag.
+    /// Hysteresis adds none.)
     ///
     /// # Parameters
     ///

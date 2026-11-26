@@ -89,6 +89,7 @@ use static_cell::StaticCell;
 
 use sonido_core::{EffectWithParams, TempoContext};
 use sonido_daisy::audio::{Interface, Running};
+use sonido_daisy::bootloader::enter_daisy_bootloader;
 use sonido_daisy::controls::HothouseBuffer;
 use sonido_daisy::effect_slot::{self, BypassCrossfade, sanitize_stereo};
 use sonido_daisy::hothouse::hothouse_control_task;
@@ -207,14 +208,6 @@ const DEFAULT_BPM: f32 = 120.0;
 const BEAT_FLASH_S: f32 = 0.07;
 /// Longest rig list: jam, every bank slot, every factory rig.
 const MAX_RIGS: usize = 1 + PATCH_SLOT_COUNT + FACTORY_RIG_COUNT;
-
-// STM32H750 backup-SRAM bootloader trigger — see RM0433 §8.11 (AHB4ENR), §7.4 (PWR CR1).
-const AHB4ENR_ADDR: *mut u32 = 0x5802_44E0 as *mut u32;
-const AHB4ENR_BKPRAMEN: u32 = 1 << 28;
-const PWR_CR1_ADDR: *mut u32 = 0x5802_4800 as *mut u32;
-const PWR_CR1_DBP: u32 = 1 << 8;
-const BACKUP_SRAM_ADDR: *mut u32 = 0x3880_0000 as *mut u32;
-const DAISY_INFINITE_TIMEOUT: u32 = 0xB007_4EFA;
 
 // ── The pedal's model ───────────────────────────────────────────────────────
 
@@ -1427,25 +1420,4 @@ async fn load_report_task() {
             ),
         }
     }
-}
-
-// ── Bootloader ──────────────────────────────────────────────────────────────
-
-/// Write the DFU-timeout magic into STM32H7 Backup SRAM and reset, which causes the
-/// Daisy Seed bootloader to remain in DFU mode indefinitely on the next boot.
-/// See RM0433 §8.11 (AHB4ENR) / §7.4 (PWR CR1) and the libDaisy bootloader source.
-#[inline(never)]
-fn enter_daisy_bootloader() -> ! {
-    unsafe {
-        core::ptr::write_volatile(
-            AHB4ENR_ADDR,
-            core::ptr::read_volatile(AHB4ENR_ADDR) | AHB4ENR_BKPRAMEN,
-        );
-        core::ptr::write_volatile(
-            PWR_CR1_ADDR,
-            core::ptr::read_volatile(PWR_CR1_ADDR) | PWR_CR1_DBP,
-        );
-        core::ptr::write_volatile(BACKUP_SRAM_ADDR, DAISY_INFINITE_TIMEOUT);
-    }
-    cortex_m::peripheral::SCB::sys_reset();
 }

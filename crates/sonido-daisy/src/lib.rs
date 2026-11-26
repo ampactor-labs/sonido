@@ -32,6 +32,7 @@
 
 pub mod adc;
 pub mod audio;
+pub mod bootloader;
 pub mod controls;
 pub mod device_sync;
 pub mod expression;
@@ -48,7 +49,6 @@ pub mod tap_tempo;
 #[cfg(feature = "platform")]
 pub mod effect_slot;
 
-/// Rigs on the pedal: read from the rig bank, check, build their effects.
 #[cfg(feature = "platform")]
 pub mod patch_loader;
 
