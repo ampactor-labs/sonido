@@ -1,0 +1,15 @@
+[package]
+name = "sonido-theory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Music theory in exact numbers for sonido - notes on the lattice of 2, 3, 5 and 7, keys, chords, changes and the pulse"
+keywords = ["music", "tuning", "just-intonation", "no_std"]
+categories = ["multimedia::audio", "no-std"]
+
+[dependencies]
+libm = { workspace = true }
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@ members = [
     "crates/sonido-platform",
     "crates/sonido-config",
     "crates/sonido-synth",
+    "crates/sonido-theory",
     "crates/sonido-plugin",
     "crates/sonido-graph-dsl",
     "crates/sonido-patch",
@@ -32,6 +33,7 @@ default-members = [
     "crates/sonido-platform",
     "crates/sonido-config",
     "crates/sonido-synth",
+    "crates/sonido-theory",
     "crates/sonido-graph-dsl",
     "crates/sonido-patch",
     "crates/sonido-rigs",
@@ -41,7 +43,7 @@ default-members = [
 version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-authors = ["Suds"]
+authors = ["Morgan Espitia"]
 repository = "https://github.com/ampactor-labs/sonido"
 
 [workspace.dependencies]
