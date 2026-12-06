@@ -56,6 +56,12 @@ pub struct SubVoice {
     pan: f32,
     /// Detune offset in cents from base pitch
     detune_cents: f32,
+    /// Precomputed `cents_to_ratio(detune_cents)` to avoid per-sample `powf`
+    detune_ratio: f32,
+    /// Precomputed constant-power left gain `cos((pan + 1) * pi / 4)`
+    pan_l: f32,
+    /// Precomputed constant-power right gain `sin((pan + 1) * pi / 4)`
+    pan_r: f32,
 }
 
 impl SubVoice {
@@ -70,15 +76,31 @@ impl SubVoice {
             osc2,
             pan: 0.0,
             detune_cents: 0.0,
+            detune_ratio: 1.0,
+            pan_l: core::f32::consts::FRAC_1_SQRT_2,
+            pan_r: core::f32::consts::FRAC_1_SQRT_2,
         }
     }
 
-    /// Set frequency for both oscillators, applying sub-voice detune and osc2 detune.
-    fn set_frequency(&mut self, base_freq: f32, osc2_detune_cents: f32) {
-        let freq = base_freq * cents_to_ratio(self.detune_cents);
+    /// Recompute cached constant-power pan gains and detune ratio.
+    fn update_cached_gains(&mut self) {
+        self.detune_ratio = if self.detune_cents.abs() > 1e-4 {
+            cents_to_ratio(self.detune_cents)
+        } else {
+            1.0
+        };
+        let angle = (self.pan + 1.0) * core::f32::consts::FRAC_PI_4;
+        let (sin_a, cos_a) = libm::sincosf(angle);
+        self.pan_l = cos_a;
+        self.pan_r = sin_a;
+    }
+
+    /// Set frequency for both oscillators using precomputed ratios (zero `powf`).
+    #[inline]
+    fn set_frequency_with_ratios(&mut self, base_freq: f32, osc2_ratio: f32) {
+        let freq = base_freq * self.detune_ratio;
         self.osc1.set_frequency(freq);
-        self.osc2
-            .set_frequency(freq * cents_to_ratio(osc2_detune_cents));
+        self.osc2.set_frequency(freq * osc2_ratio);
     }
 
     /// Reset oscillator phase.
@@ -154,8 +176,10 @@ pub struct Voice {
     /// Stereo width for unison pan distribution (0.0 to 1.0)
     stereo_width: f32,
 
-    /// Filter (shared across all sub-voices)
+    /// Left/mono filter (shared parameters with `filter_r` for true stereo unison)
     pub filter: StateVariableFilter,
+    /// Right-channel stereo filter mirror (prevents L/R state interleaving on unison)
+    filter_r: StateVariableFilter,
     /// Amplitude envelope
     pub amp_env: AdsrEnvelope,
     /// Filter envelope
@@ -184,12 +208,21 @@ pub struct Voice {
     // Voice parameters
     /// Oscillator 2 detune in cents
     osc2_detune: f32,
+    /// Cached `cents_to_ratio(osc2_detune)`
+    osc2_ratio: f32,
+    /// Cached `1.0 / sqrt(unison_count)`
+    unison_gain: f32,
     /// Oscillator mix (0 = osc1 only, 1 = osc2 only)
     osc_mix: f32,
     /// Filter envelope amount (bipolar, in Hz)
     filter_env_amount: f32,
     /// Base filter cutoff frequency
     filter_cutoff: f32,
+    /// Cached per-voice frequency / filter tracking to skip redundant per-sample transcendentals
+    last_base_freq: f32,
+    last_pitch_mod: f32,
+    last_cutoff: f32,
+    ctrl_counter: u8,
 
     // External modulation (set by parent synth LFOs, etc.)
     /// External pitch modulation in semitones (additive with mod matrix).
@@ -224,6 +257,7 @@ impl Voice {
             unison_spread: 0.0,
             stereo_width: 1.0,
             filter: StateVariableFilter::new(sample_rate),
+            filter_r: StateVariableFilter::new(sample_rate),
             amp_env: AdsrEnvelope::new(sample_rate),
             filter_env: AdsrEnvelope::new(sample_rate),
             mod_matrix: ModulationMatrix::new(),
@@ -235,9 +269,15 @@ impl Voice {
             active: false,
             sample_rate,
             osc2_detune: 0.0,
+            osc2_ratio: 1.0,
+            unison_gain: 1.0,
             osc_mix: 0.0,
             filter_env_amount: 0.0,
             filter_cutoff: 1000.0,
+            last_base_freq: 0.0,
+            last_pitch_mod: 0.0,
+            last_cutoff: -1.0,
+            ctrl_counter: 0,
             external_pitch_mod: 0.0,
             external_filter_mod: 0.0,
             mpe_pitch_bend_semitones: 0.0,
@@ -248,6 +288,8 @@ impl Voice {
 
         voice.filter.set_cutoff(1000.0);
         voice.filter.set_resonance(1.0);
+        voice.filter_r.set_cutoff(1000.0);
+        voice.filter_r.set_resonance(1.0);
 
         voice
     }
@@ -259,6 +301,7 @@ impl Voice {
             sv.set_sample_rate(sample_rate);
         }
         self.filter.set_sample_rate(sample_rate);
+        self.filter_r.set_sample_rate(sample_rate);
         self.amp_env.set_sample_rate(sample_rate);
         self.filter_env.set_sample_rate(sample_rate);
         self.freq_target.set_sample_rate(sample_rate);
@@ -285,9 +328,15 @@ impl Voice {
 
         // Reset sub-voice oscillators and apply frequencies
         for sv in &mut self.sub_voices[..self.unison_count] {
-            sv.set_frequency(freq, self.osc2_detune);
+            sv.set_frequency_with_ratios(freq, self.osc2_ratio);
             sv.reset();
         }
+        self.last_base_freq = freq;
+        self.last_pitch_mod = 0.0;
+        self.last_cutoff = -1.0;
+        self.ctrl_counter = 0;
+        self.filter_r.set_resonance(self.filter.resonance());
+        self.filter_r.set_output_type(self.filter.output_type());
 
         self.amp_env.gate_on();
         self.filter_env.gate_on();
@@ -320,6 +369,10 @@ impl Voice {
             sv.reset();
         }
         self.filter.reset();
+        self.filter_r.reset();
+        self.last_base_freq = 0.0;
+        self.last_pitch_mod = 0.0;
+        self.last_cutoff = -1.0;
         self.mod_values = ModulationValues::new();
     }
 
@@ -377,11 +430,18 @@ impl Voice {
     /// Range: -2400.0 to 2400.0 cents (-2 to +2 octaves).
     pub fn set_osc2_detune(&mut self, cents: f32) {
         self.osc2_detune = cents;
+        self.osc2_ratio = if cents.abs() > 1e-4 {
+            cents_to_ratio(cents)
+        } else {
+            1.0
+        };
         if self.active {
             let base_freq = midi_to_freq(self.note);
             for sv in &mut self.sub_voices[..self.unison_count] {
-                sv.set_frequency(base_freq, cents);
+                sv.set_frequency_with_ratios(base_freq, self.osc2_ratio);
             }
+            self.last_base_freq = base_freq;
+            self.last_pitch_mod = 0.0;
         }
     }
 
@@ -406,6 +466,8 @@ impl Voice {
     pub fn set_filter_cutoff(&mut self, freq: f32) {
         self.filter_cutoff = freq;
         self.filter.set_cutoff(freq);
+        self.filter_r.set_cutoff(freq);
+        self.last_cutoff = freq;
     }
 
     /// Set portamento (glide) time in milliseconds.
@@ -552,9 +614,11 @@ impl Voice {
     /// Recalculate sub-voice detune and pan from unison parameters.
     fn recalculate_unison_distribution(&mut self) {
         let count = self.unison_count;
+        self.unison_gain = 1.0 / libm::sqrtf(count as f32);
         if count == 1 {
             self.sub_voices[0].detune_cents = 0.0;
             self.sub_voices[0].pan = 0.0;
+            self.sub_voices[0].update_cached_gains();
             return;
         }
 
@@ -563,7 +627,10 @@ impl Voice {
             let t = 2.0 * i as f32 / divisor - 1.0; // -1.0 to 1.0
             self.sub_voices[i].detune_cents = self.unison_spread * t;
             self.sub_voices[i].pan = self.stereo_width * t;
+            self.sub_voices[i].update_cached_gains();
         }
+        // Force immediate frequency refresh for active voices
+        self.last_base_freq = -1.0;
     }
 
     /// Process one mono sample.
@@ -594,11 +661,6 @@ impl Voice {
         // Advance portamento and get current base frequency
         let base_freq = self.freq_target.advance();
 
-        // Update sub-voice frequencies with portamento
-        for sv in &mut self.sub_voices[..self.unison_count] {
-            sv.set_frequency(base_freq, self.osc2_detune);
-        }
-
         // Advance envelopes
         let amp_env_val = self.amp_env.advance();
         let filter_env_val = self.filter_env.advance();
@@ -606,7 +668,6 @@ impl Voice {
         // Populate mod values from voice state and MPE per-note dimensions.
         self.mod_values.amp_env = amp_env_val;
         self.mod_values.filter_env = filter_env_val;
-        // MPE pressure → aftertouch source; MPE slide → custom1 source
         self.mod_values.aftertouch = self.mpe_pressure;
         self.mod_values.custom1 = self.mpe_slide;
 
@@ -621,50 +682,73 @@ impl Voice {
             .mod_matrix
             .get_modulation(ModDestination::Amplitude, &self.mod_values);
 
-        // Apply pitch modulation (in semitones) to sub-voice frequencies.
-        // MPE per-note pitch bend is additive with global LFO/mod-matrix pitch.
+        // Only recalculate sub-voice frequencies when base pitch or pitch modulation changed
         let total_pitch_mod = pitch_mod + self.external_pitch_mod + self.mpe_pitch_bend_semitones;
-        if total_pitch_mod.abs() > 1e-6 {
-            let pitch_ratio = cents_to_ratio(total_pitch_mod * 100.0);
+        let freq_dirty = (base_freq - self.last_base_freq).abs() > 1e-4
+            || (total_pitch_mod - self.last_pitch_mod).abs() > 1e-5;
+        if freq_dirty {
+            let eff_base = if total_pitch_mod.abs() > 1e-6 {
+                base_freq * cents_to_ratio(total_pitch_mod * 100.0)
+            } else {
+                base_freq
+            };
             for sv in &mut self.sub_voices[..self.unison_count] {
-                let f1 = sv.osc1.frequency() * pitch_ratio;
-                let f2 = sv.osc2.frequency() * pitch_ratio;
-                sv.osc1.set_frequency(f1);
-                sv.osc2.set_frequency(f2);
+                sv.set_frequency_with_ratios(eff_base, self.osc2_ratio);
             }
+            self.last_base_freq = base_freq;
+            self.last_pitch_mod = total_pitch_mod;
         }
 
-        // Sum sub-voices with stereo panning
+        // Sum sub-voices with precomputed constant-power stereo pan gains
         let mut left = 0.0_f32;
         let mut right = 0.0_f32;
         let count = self.unison_count;
         for sv in &mut self.sub_voices[..count] {
             let sample = sv.advance(self.osc_mix);
-            // Constant-power pan law: left = cos(angle), right = sin(angle)
-            // where angle = (pan + 1) * pi/4 maps [-1,1] to [0, pi/2]
-            let angle = (sv.pan + 1.0) * core::f32::consts::FRAC_PI_4;
-            let (sin_a, cos_a) = libm::sincosf(angle);
-            left += sample * cos_a;
-            right += sample * sin_a;
+            left += sample * sv.pan_l;
+            right += sample * sv.pan_r;
         }
 
-        // Normalize gain: 1/sqrt(count) to maintain perceived loudness
-        let gain_norm = 1.0 / libm::sqrtf(count as f32);
-        left *= gain_norm;
-        right *= gain_norm;
+        // Normalize gain: precomputed 1/sqrt(count)
+        left *= self.unison_gain;
+        right *= self.unison_gain;
 
-        // Apply filter with envelope + mod matrix + external modulation (bipolar env amount)
-        let modulated_cutoff = self.filter_cutoff
-            + filter_env_val * self.filter_env_amount
-            + filter_mod * 1000.0
-            + self.external_filter_mod;
-        self.filter
-            .set_cutoff(modulated_cutoff.clamp(20.0, 20000.0));
-        left = self.filter.process(left);
-        // Process right through filter — for dual-mono, same filter state is fine
-        // since SVF is stateful; for true stereo filter we'd need two filters.
-        // This matches the original mono filter behavior.
-        right = self.filter.process(right);
+        // Update filter coefficients at 3 kHz control rate (every 16 samples) to avoid
+        // per-sample `tanf` while staying completely zipper-free.
+        if self.ctrl_counter.is_multiple_of(16) {
+            let modulated_cutoff = (self.filter_cutoff
+                + filter_env_val * self.filter_env_amount
+                + filter_mod * 1000.0
+                + self.external_filter_mod)
+                .clamp(20.0, 20000.0);
+            if (modulated_cutoff - self.last_cutoff).abs() > 0.5 {
+                self.filter.set_cutoff(modulated_cutoff);
+                if count > 1 {
+                    self.filter_r.set_cutoff(modulated_cutoff);
+                }
+                self.last_cutoff = modulated_cutoff;
+            }
+            if count > 1 {
+                let q = self.filter.resonance();
+                if (self.filter_r.resonance() - q).abs() > 1e-4 {
+                    self.filter_r.set_resonance(q);
+                }
+                let ty = self.filter.output_type();
+                if self.filter_r.output_type() != ty {
+                    self.filter_r.set_output_type(ty);
+                }
+            }
+        }
+        self.ctrl_counter = self.ctrl_counter.wrapping_add(1);
+
+        // True-stereo SVF on unison voices; single-filter fast path when mono (unison == 1)
+        if count == 1 {
+            left = self.filter.process(left);
+            right = left;
+        } else {
+            left = self.filter.process(left);
+            right = self.filter_r.process(right);
+        }
 
         // Apply amplitude envelope with velocity scaling and mod matrix
         let velocity_scale = self.velocity as f32 / 127.0;
@@ -766,11 +850,13 @@ impl<const N: usize> VoiceManager<N> {
     }
 
     /// Trigger a note off.
+    ///
+    /// Releases **every** active voice playing `note`, so a note that was
+    /// retriggered (or doubled by overlapping chords) can never be left stuck.
     pub fn note_off(&mut self, note: u8) {
         for voice in &mut self.voices {
             if voice.is_active() && voice.note() == note {
                 voice.note_off();
-                return;
             }
         }
     }
