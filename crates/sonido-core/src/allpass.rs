@@ -88,8 +88,8 @@ impl AllpassFilter {
     /// Process a single sample through the allpass filter.
     ///
     /// Uses the Schroeder allpass structure:
-    /// v[n] = input + g·v[n−D] (written to the delay)
-    /// output = v[n−D] − g·v[n]
+    /// - `v[n] = input + g·v[n−D]` (written to the delay)
+    /// - `output = v[n−D] − g·v[n]`
     #[inline]
     pub fn process(&mut self, input: f32) -> f32 {
         // Integer read: the sample written `length` samples ago.
