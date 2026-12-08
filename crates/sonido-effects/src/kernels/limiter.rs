@@ -143,8 +143,8 @@ pub struct LimiterParams {
     /// Lookahead delay in milliseconds.
     ///
     /// Range: 0.0 to 10.0 ms. Sets the processing latency reported to the host.
-    /// A value of 0.0 disables lookahead (brickwall still guaranteed, but one-sample
-    /// transient overshoot is possible before gain reduction engages).
+    /// A value of 0.0 disables lookahead (brickwall still guaranteed with
+    /// zero-sample latency via instant attack on the current sample).
     pub lookahead_ms: f32,
     /// Final output level trim in decibels.
     ///
@@ -244,8 +244,8 @@ kernel_params! {
 /// 2. The absolute input value is pushed into a monotonic deque that tracks the
 ///    sliding-window maximum over the lookahead window. O(1) amortized.
 /// 3. Gain reduction is computed and smoothed (instant attack, exponential release).
-/// 4. The delayed output sample at `write_pos + lookahead_samples + 1` is read and
-///    scaled by the smoothed gain and output level.
+/// 4. The delayed output sample at `(write_pos + len - lookahead_samples) % len`
+///    is read and scaled by the smoothed gain and output level.
 /// 5. `write_pos` advances.
 ///
 /// ## Coefficient Caching
@@ -259,8 +259,9 @@ pub struct LimiterKernel {
 
     /// Circular delay buffer for the left channel.
     ///
-    /// Length is `max_lookahead_samples`. New input is written at `write_pos`;
-    /// output is read at `(write_pos + lookahead_samples + 1) % len`.
+    /// Length is `max_lookahead_samples` (`ms_to_samples(MAX_LOOKAHEAD_MS, sr) + 1`).
+    /// New input is written at `write_pos`; output is read at
+    /// `(write_pos + len - lookahead_samples) % len`.
     buffer_l: Vec<f32>,
 
     /// Circular delay buffer for the right channel.
@@ -317,7 +318,9 @@ impl LimiterKernel {
     /// Buffers are allocated once for `MAX_LOOKAHEAD_MS` (10 ms) at the given
     /// sample rate. Default param values are used to prime the caches.
     pub fn new(sample_rate: f32) -> Self {
-        let max_samples = ms_to_samples(MAX_LOOKAHEAD_MS, sample_rate);
+        // +1 ensures lookahead_samples == ms_to_samples(MAX_LOOKAHEAD_MS, sr) fits
+        // without aliasing write_pos (and guarantees len >= 1 at any sample rate).
+        let max_samples = ms_to_samples(MAX_LOOKAHEAD_MS, sample_rate) + 1;
         let defaults = LimiterParams::default();
         let lookahead_samples =
             ms_to_samples(defaults.lookahead_ms, sample_rate).min(max_samples.saturating_sub(1));
@@ -442,19 +445,21 @@ impl DspKernel for LimiterKernel {
         self.buffer_r[self.write_pos] = right;
 
         // ── Peak detection — monotonic deque: O(1) amortized, linked stereo ──
+        // Window covers [sample_index - lookahead_samples ..= sample_index], i.e.
+        // from the delayed sample leaving the buffer right now through the newest input.
         let abs_l = fabsf(left);
         let abs_r = fabsf(right);
         let peak_l = Self::deque_push_and_max(
             &mut self.peak_deque_l,
             self.sample_index,
             abs_l,
-            self.lookahead_samples + 1,
+            self.lookahead_samples,
         );
         let peak_r = Self::deque_push_and_max(
             &mut self.peak_deque_r,
             self.sample_index,
             abs_r,
-            self.lookahead_samples + 1,
+            self.lookahead_samples,
         );
         self.sample_index += 1;
         let peak = if peak_l > peak_r { peak_l } else { peak_r };
@@ -471,10 +476,8 @@ impl DspKernel for LimiterKernel {
             self.release_coeff * self.gain_reduction + (1.0 - self.release_coeff) * target
         };
 
-        // ── Read delayed sample from the output end of the buffer ──
-        // The read pointer sits `lookahead_samples + 1` ahead of the write pointer
-        // (wrapping), which is `lookahead_samples` samples behind the freshest input.
-        let read_pos = (self.write_pos + self.lookahead_samples + 1) % len;
+        // ── Read delayed sample `lookahead_samples` behind the current write position ──
+        let read_pos = (self.write_pos + len - self.lookahead_samples) % len;
         let delayed_l = self.buffer_l[read_pos];
         let delayed_r = self.buffer_r[read_pos];
 
@@ -510,7 +513,7 @@ impl DspKernel for LimiterKernel {
     fn set_sample_rate(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate;
 
-        let max_samples = ms_to_samples(MAX_LOOKAHEAD_MS, sample_rate);
+        let max_samples = ms_to_samples(MAX_LOOKAHEAD_MS, sample_rate) + 1;
         self.max_lookahead_samples = max_samples;
         self.buffer_l = vec![0.0; max_samples];
         self.buffer_r = vec![0.0; max_samples];
@@ -731,6 +734,104 @@ mod tests {
         // Default lookahead = 5 ms at 48000 Hz = 240 samples.
         let expected = (5.0_f32 * 48000.0 / 1000.0) as usize;
         assert_eq!(kernel.latency_samples(), expected);
+    }
+
+    #[test]
+    fn impulse_delay_matches_reported_latency_at_every_lookahead() {
+        let sr = 48000.0_f32;
+        for (lookahead_ms, expected_samples) in [
+            (0.0_f32, 0_usize),
+            (1.0, 48),
+            (2.0, 96),
+            (4.0, 192),
+            (5.0, 240),
+            (6.0, 288),
+            (8.0, 384),
+            (10.0, 480),
+        ] {
+            let mut kernel = LimiterKernel::new(sr);
+            let params = LimiterParams {
+                lookahead_ms,
+                ..LimiterParams::default()
+            };
+
+            let mut first_nonzero = None;
+            let mut nonzero_count = 0;
+            for i in 0..1024 {
+                let x = if i == 0 { 0.01 } else { 0.0 };
+                let (l, r) = kernel.process_stereo(x, x, &params);
+                if fabsf(l) > 0.0 || fabsf(r) > 0.0 {
+                    if first_nonzero.is_none() {
+                        first_nonzero = Some(i);
+                    }
+                    nonzero_count += 1;
+                }
+            }
+
+            assert_eq!(
+                kernel.latency_samples(),
+                expected_samples,
+                "reported latency mismatch at lookahead={lookahead_ms} ms"
+            );
+            assert_eq!(
+                first_nonzero,
+                Some(expected_samples),
+                "measured impulse delay mismatch at lookahead={lookahead_ms} ms"
+            );
+            assert_eq!(
+                nonzero_count, 1,
+                "single impulse should produce a single nonzero output sample at lookahead={lookahead_ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn brickwall_holds_at_every_lookahead() {
+        // Verify the peak window covers the sample leaving the delay line at
+        // every lookahead (0..=10 ms), on both a sudden impulse and a +6 dBFS tone.
+        let sr = 48000.0_f32;
+        let threshold_db = -2.5_f32;
+        let ceiling_db = 0.0_f32;
+        let limit_linear = db_to_linear(threshold_db) * db_to_linear(ceiling_db);
+
+        for lookahead_ms in [0.0_f32, 1.0, 2.0, 5.0, 8.0, 10.0] {
+            // 1. Sudden +6 dBFS impulse out of silence (worst-case transient).
+            let mut kernel = LimiterKernel::new(sr);
+            let params = LimiterParams {
+                threshold_db,
+                ceiling_db,
+                lookahead_ms,
+                output_db: 0.0,
+                ..LimiterParams::default()
+            };
+            let mut max_out = 0.0_f32;
+            for i in 0..1024 {
+                let x = if i == 100 { 2.0 } else { 0.0 };
+                let (l, r) = kernel.process_stereo(x, x, &params);
+                max_out = max_out.max(fabsf(l)).max(fabsf(r));
+            }
+            assert!(
+                max_out <= limit_linear + 1e-4,
+                "impulse overshoot at lookahead={lookahead_ms} ms: peak {max_out:.6} > {limit_linear:.6}"
+            );
+            assert!(
+                max_out > limit_linear * 0.5,
+                "impulse unexpectedly crushed at lookahead={lookahead_ms} ms: peak {max_out:.6}"
+            );
+
+            // 2. Sustained 997 Hz tone at +6 dBFS.
+            kernel.reset();
+            let mut max_tone = 0.0_f32;
+            for i in 0..4800 {
+                let x = 2.0 * libm::sinf(2.0 * core::f32::consts::PI * 997.0 * i as f32 / sr);
+                let (l, r) = kernel.process_stereo(x, x, &params);
+                max_tone = max_tone.max(fabsf(l)).max(fabsf(r));
+            }
+            assert!(
+                max_tone <= limit_linear + 1e-4,
+                "tone overshoot at lookahead={lookahead_ms} ms: peak {max_tone:.6} > {limit_linear:.6}"
+            );
+        }
     }
 
     #[test]

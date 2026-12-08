@@ -48,6 +48,7 @@ pub const MAX_FRAMES: usize = 8;
 /// - `frame_count` ≤ `MAX_FRAMES`
 /// - Each frame entry contains `MIP_LEVELS` sub-arrays of `WAVE_SIZE` samples
 /// - All samples are in the range [-1.0, 1.0] (enforced by factory constructors)
+#[derive(Clone)]
 pub struct Wavetable {
     /// `frames[frame][mip_level][sample]`
     frames: [[[f32; WAVE_SIZE]; MIP_LEVELS]; MAX_FRAMES],
@@ -307,6 +308,114 @@ impl Wavetable {
         }
 
         Self::new(&frames)
+    }
+
+    /// Multi-frame crystalline glass/chime wavetable (4 frames).
+    ///
+    /// Morphs from pure sine through harmonic bell clusters to shimmering
+    /// high-order metallic spectra.
+    pub fn glass() -> Self {
+        let profiles: [&[(usize, f32)]; 4] = [
+            &[(1, 1.0), (2, 0.15)],
+            &[(1, 1.0), (2, 0.45), (3, 0.35), (6, 0.25), (9, 0.14)],
+            &[
+                (1, 0.8),
+                (3, 0.55),
+                (5, 0.45),
+                (7, 0.38),
+                (11, 0.30),
+                (15, 0.22),
+            ],
+            &[
+                (1, 0.6),
+                (4, 0.5),
+                (7, 0.45),
+                (10, 0.42),
+                (14, 0.35),
+                (19, 0.30),
+                (24, 0.24),
+            ],
+        ];
+        Self::from_harmonic_profiles(&profiles)
+    }
+
+    /// Multi-frame drawbar organ wavetable (4 frames).
+    ///
+    /// Morphs from warm 8'+4' flute through jazz percussive drawbars to a full
+    /// bright cathedral mixture.
+    pub fn organ() -> Self {
+        let profiles: [&[(usize, f32)]; 4] = [
+            &[(1, 1.0), (2, 0.55), (3, 0.18)],
+            &[(1, 1.0), (2, 0.75), (3, 0.60), (4, 0.35), (6, 0.20)],
+            &[
+                (1, 0.9),
+                (2, 0.8),
+                (3, 0.7),
+                (4, 0.65),
+                (6, 0.45),
+                (8, 0.40),
+            ],
+            &[
+                (1, 0.85),
+                (2, 0.8),
+                (3, 0.75),
+                (4, 0.7),
+                (5, 0.55),
+                (6, 0.55),
+                (8, 0.5),
+                (12, 0.35),
+            ],
+        ];
+        Self::from_harmonic_profiles(&profiles)
+    }
+
+    fn from_harmonic_profiles(profiles: &[&[(usize, f32)]]) -> Self {
+        let mut frames = [[0.0f32; WAVE_SIZE]; 4];
+        let count = profiles.len().min(4);
+        for fi in 0..count {
+            for (i, s) in frames[fi].iter_mut().enumerate() {
+                let phi = 2.0 * PI * i as f32 / WAVE_SIZE as f32;
+                let mut v = 0.0f32;
+                for &(h, amp) in profiles[fi] {
+                    v += amp * libm::sinf(h as f32 * phi);
+                }
+                *s = v;
+            }
+            let peak = frames[fi]
+                .iter()
+                .copied()
+                .map(libm::fabsf)
+                .fold(0.0f32, f32::max)
+                .max(1e-6);
+            for s in &mut frames[fi] {
+                *s /= peak;
+            }
+        }
+        Self::new(&frames[..count])
+    }
+
+    /// Sample this wavetable directly at `phase` with automatic bandlimited mip
+    /// selection for `freq_hz` at `sample_rate`, enabling multiple voices to
+    /// share one wavetable in memory.
+    ///
+    /// Level 0 preserves full 128-harmonic bandwidth for bass/midrange pitches;
+    /// higher pitches step up mip levels (`ceil(log2(freq * WAVE_SIZE / sr))`)
+    /// so harmonics remain below Nyquist without attenuating low notes.
+    #[inline]
+    pub fn sample(&self, morph: f32, freq_hz: f32, sample_rate: f32, phase: f32) -> f32 {
+        let mip = if freq_hz <= 0.0 || sample_rate <= 0.0 {
+            0
+        } else {
+            let phase_step_samples = freq_hz * WAVE_SIZE as f32 / sample_rate;
+            if phase_step_samples <= 1.0 {
+                0
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let level = libm::ceilf(libm::log2f(phase_step_samples)) as usize;
+                level.min(MIP_LEVELS - 1)
+            }
+        };
+        self.read_morphed(morph, mip, phase)
     }
 }
 

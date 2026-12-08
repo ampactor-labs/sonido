@@ -156,17 +156,21 @@
 #[cfg(not(feature = "std"))]
 extern crate alloc;
 
+pub mod arp;
 pub mod audio_mod;
 pub mod envelope;
 pub mod fm;
 pub mod mod_matrix;
 pub mod modal;
 pub mod oscillator;
+pub mod pluck;
+pub mod poly_engine;
 pub mod synth;
 pub mod voice;
 pub mod wavetable;
 
 // Re-export main types at crate root
+pub use arp::{ArpDivision, ArpEvent, ArpPattern, Arpeggiator, euclidean_hit};
 pub use audio_mod::{AudioGate, AudioModSource};
 pub use envelope::{AdsrEnvelope, EnvelopeState};
 pub use mod_matrix::{
@@ -174,6 +178,10 @@ pub use mod_matrix::{
 };
 pub use modal::{Mallet, ModalBank, Mode};
 pub use oscillator::{Oscillator, OscillatorWaveform};
+pub use pluck::PluckVoice;
+pub use poly_engine::{
+    EngineKind, FACTORY_PATCHES, ModalModel, MultiSynth, PatchConfig, SynthPatch, WavetableBank,
+};
 pub use synth::{MonophonicSynth, PolyphonicSynth, SynthNode};
 pub use voice::{
     MAX_UNISON, SubVoice, Voice, VoiceAllocationMode, VoiceManager, cents_to_ratio, freq_to_midi,

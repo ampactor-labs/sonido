@@ -6,7 +6,7 @@
 //! its CPU load and its rig list, with each rig's **Play** (and a bank rig's
 //! **Erase**), and **Send this rig**, all through `sonido_patch::client` on a
 //! worker thread so the editor never waits on USB. In the browser, Send this
-//! rig goes over Web Serial ([`crate::web_serial`]).
+//! rig goes over Web Serial (`web_serial`).
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 

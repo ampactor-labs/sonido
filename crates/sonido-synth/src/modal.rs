@@ -475,6 +475,9 @@ pub mod presets {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
+    use alloc::vec::Vec;
+
     use super::*;
 
     const FS: f32 = 48_000.0;

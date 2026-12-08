@@ -107,7 +107,7 @@ const NODE_WIDTH: f32 = 200.0;
 /// How many settings an effect node shows.
 const READOUT_LINES: usize = 2;
 
-/// An effect node's live readout: its first [`READOUT_LINES`] visible
+/// An effect node's live readout: its first two (`READOUT_LINES`) visible
 /// parameters as `SHORT value`, each value in the host's own formatting
 /// ([`ParamDescriptor::format_value`]), so a node and its panel agree.
 pub fn readout_lines(

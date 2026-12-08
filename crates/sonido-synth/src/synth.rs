@@ -432,6 +432,10 @@ pub struct PolyphonicSynth<const VOICES: usize> {
     // LFO modulation amounts
     lfo1_to_pitch: f32,
     lfo1_to_filter: f32,
+    lfo2_to_pitch: f32,
+    lfo2_to_filter: f32,
+    /// Global pitch bend in semitones.
+    pitch_bend_semitones: f32,
 }
 
 impl<const VOICES: usize> PolyphonicSynth<VOICES> {
@@ -451,6 +455,9 @@ impl<const VOICES: usize> PolyphonicSynth<VOICES> {
             filter_env_amount: 0.0,
             lfo1_to_pitch: 0.0,
             lfo1_to_filter: 0.0,
+            lfo2_to_pitch: 0.0,
+            lfo2_to_filter: 0.0,
+            pitch_bend_semitones: 0.0,
         };
 
         // Apply default waveforms to all voices
@@ -575,6 +582,94 @@ impl<const VOICES: usize> PolyphonicSynth<VOICES> {
         self.lfo1_to_filter = hz;
     }
 
+    /// Set LFO 2 rate in Hz.
+    pub fn set_lfo2_rate(&mut self, hz: f32) {
+        self.lfo2.set_frequency(hz);
+    }
+
+    /// Set LFO 2 waveform.
+    pub fn set_lfo2_waveform(&mut self, waveform: LfoWaveform) {
+        self.lfo2.set_waveform(waveform);
+    }
+
+    /// Set LFO 2 to pitch modulation in semitones.
+    pub fn set_lfo2_to_pitch(&mut self, semitones: f32) {
+        self.lfo2_to_pitch = semitones;
+    }
+
+    /// Set LFO 2 to filter modulation in Hz.
+    pub fn set_lfo2_to_filter(&mut self, hz: f32) {
+        self.lfo2_to_filter = hz;
+    }
+
+    /// Set unison sub-voice count (1..=16) for all voices.
+    pub fn set_unison_count(&mut self, count: usize) {
+        for voice in self.voices.voices_mut() {
+            voice.set_unison_count(count);
+        }
+    }
+
+    /// Set unison detune spread in cents for all voices.
+    pub fn set_unison_spread(&mut self, cents: f32) {
+        for voice in self.voices.voices_mut() {
+            voice.set_unison_spread(cents);
+        }
+    }
+
+    /// Set stereo pan width (0.0..=1.0) across unison sub-voices.
+    pub fn set_stereo_width(&mut self, width: f32) {
+        for voice in self.voices.voices_mut() {
+            voice.set_stereo_width(width);
+        }
+    }
+
+    /// Set filter output mode (lowpass, bandpass, highpass, notch) for all voices.
+    pub fn set_filter_type(&mut self, filter_type: SvfOutput) {
+        for voice in self.voices.voices_mut() {
+            voice.filter.set_output_type(filter_type);
+        }
+    }
+
+    /// Set filter envelope attack time in milliseconds for all voices.
+    pub fn set_filter_attack(&mut self, ms: f32) {
+        for voice in self.voices.voices_mut() {
+            voice.filter_env.set_attack_ms(ms);
+        }
+    }
+
+    /// Set filter envelope decay time in milliseconds for all voices.
+    pub fn set_filter_decay(&mut self, ms: f32) {
+        for voice in self.voices.voices_mut() {
+            voice.filter_env.set_decay_ms(ms);
+        }
+    }
+
+    /// Set filter envelope sustain level (0.0..=1.0) for all voices.
+    pub fn set_filter_sustain(&mut self, level: f32) {
+        for voice in self.voices.voices_mut() {
+            voice.filter_env.set_sustain(level);
+        }
+    }
+
+    /// Set filter envelope release time in milliseconds for all voices.
+    pub fn set_filter_release(&mut self, ms: f32) {
+        for voice in self.voices.voices_mut() {
+            voice.filter_env.set_release_ms(ms);
+        }
+    }
+
+    /// Set portamento (glide) time in milliseconds for all voices.
+    pub fn set_portamento_ms(&mut self, ms: f32) {
+        for voice in self.voices.voices_mut() {
+            voice.set_portamento_time(ms);
+        }
+    }
+
+    /// Set global pitch bend in semitones applied across all active voices.
+    pub fn set_pitch_bend(&mut self, semitones: f32) {
+        self.pitch_bend_semitones = semitones.clamp(-24.0, 24.0);
+    }
+
     fn update_voice_params(&mut self) {
         for voice in self.voices.voices_mut() {
             voice.set_osc1_waveform(self.osc1_waveform);
@@ -612,11 +707,13 @@ impl<const VOICES: usize> PolyphonicSynth<VOICES> {
     pub fn process(&mut self) -> f32 {
         // Get global LFO values
         let lfo1_val = self.lfo1.advance();
-        let _lfo2_val = self.lfo2.advance();
+        let lfo2_val = self.lfo2.advance();
 
-        // Apply LFO modulation via Voice external mod fields
-        let pitch_mod = lfo1_val * self.lfo1_to_pitch; // semitones
-        let filter_mod = lfo1_val * self.lfo1_to_filter; // Hz
+        // Apply LFO + pitch-bend modulation via Voice external mod fields
+        let pitch_mod = lfo1_val * self.lfo1_to_pitch
+            + lfo2_val * self.lfo2_to_pitch
+            + self.pitch_bend_semitones;
+        let filter_mod = lfo1_val * self.lfo1_to_filter + lfo2_val * self.lfo2_to_filter;
 
         for voice in self.voices.voices_mut() {
             voice.set_external_pitch_mod(pitch_mod);
@@ -631,10 +728,12 @@ impl<const VOICES: usize> PolyphonicSynth<VOICES> {
     #[inline]
     pub fn process_stereo(&mut self) -> (f32, f32) {
         let lfo1_val = self.lfo1.advance();
-        let _lfo2_val = self.lfo2.advance();
+        let lfo2_val = self.lfo2.advance();
 
-        let pitch_mod = lfo1_val * self.lfo1_to_pitch;
-        let filter_mod = lfo1_val * self.lfo1_to_filter;
+        let pitch_mod = lfo1_val * self.lfo1_to_pitch
+            + lfo2_val * self.lfo2_to_pitch
+            + self.pitch_bend_semitones;
+        let filter_mod = lfo1_val * self.lfo1_to_filter + lfo2_val * self.lfo2_to_filter;
 
         for voice in self.voices.voices_mut() {
             voice.set_external_pitch_mod(pitch_mod);
