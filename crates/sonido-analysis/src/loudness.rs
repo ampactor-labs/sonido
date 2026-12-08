@@ -215,8 +215,9 @@ fn mean_sq_to_lufs(mean_sq: f64) -> f32 {
 ///
 /// # Block sizes
 ///
-/// - **400 ms** block: used for momentary loudness and gating
-/// - **3 s** window (7½ overlapping 400 ms blocks): short-term loudness
+/// - **400 ms** block (100 ms hop, 75% overlap per ITU-R BS.1770-4): used for
+///   momentary loudness and integrated gating
+/// - **3 s** window (30 × 100 ms sub-blocks): short-term loudness
 /// - **Full program**: integrated loudness with absolute + relative gating
 ///
 /// # Invariants
@@ -233,17 +234,26 @@ pub struct LufsMeter {
     /// True-peak detectors per channel.
     tp_l: TruePeakDetector,
     tp_r: TruePeakDetector,
-    /// Samples in current 400 ms block.
-    block_buf: Vec<f64>,
-    /// Target block size in samples (400 ms).
-    block_size: usize,
-    /// Rolling window of 400 ms block mean-square values (stereo summed).
+    /// Sum of K-weighted `L² + R²` in the current 100 ms sub-block.
+    hop_sum: f64,
+    /// Number of samples accumulated in the current 100 ms sub-block.
+    hop_count: usize,
+    /// Sub-block hop size in samples (100 ms = 25% of a 400 ms gating block).
+    hop_size: usize,
+    /// Rolling window of the most recent 100 ms sub-block mean-square values.
     ///
-    /// Short-term: last 7–8 blocks (~3 s); momentary: last block.
-    block_history: VecDeque<f64>,
-    /// All gated block mean-square values for integrated measurement.
+    /// Up to 30 sub-blocks (3.0 s) for short-term loudness; the last 4
+    /// sub-blocks (400 ms) form each momentary and integrated gating block.
+    hop_history: VecDeque<f64>,
+    /// All 75%-overlapping 400 ms block mean-square values for integrated measurement.
     integrated_blocks: Vec<f64>,
 }
+
+/// Number of 100 ms hops in a 400 ms gating / momentary block (75% overlap).
+const BLOCK_HOPS: usize = 4;
+
+/// Number of 100 ms hops in a 3.0 s short-term window.
+const SHORT_TERM_HOPS: usize = 30;
 
 impl LufsMeter {
     /// Create a new meter for the given sample rate (Hz).
@@ -253,16 +263,17 @@ impl LufsMeter {
     /// - `sample_rate`: Sample rate in Hz. Typical values: 44100, 48000, 96000.
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate as f64;
-        let block_size = (sr * 0.4).round() as usize; // 400 ms
+        let hop_size = (sr * 0.1).round().max(1.0) as usize; // 100 ms
         Self {
             sample_rate: sr,
             kw_l: KWeightFilter::new(sr),
             kw_r: KWeightFilter::new(sr),
             tp_l: TruePeakDetector::new(),
             tp_r: TruePeakDetector::new(),
-            block_buf: Vec::with_capacity(block_size * 2),
-            block_size,
-            block_history: VecDeque::with_capacity(8),
+            hop_sum: 0.0,
+            hop_count: 0,
+            hop_size,
+            hop_history: VecDeque::with_capacity(SHORT_TERM_HOPS),
             integrated_blocks: Vec::new(),
         }
     }
@@ -288,48 +299,55 @@ impl LufsMeter {
             self.tp_l.push(l);
             self.tp_r.push(r);
             // Accumulate mean-square sum: L² + R² (stereo sum as per BS.1770 eq. 2)
-            self.block_buf.push(kl * kl + kr * kr);
+            self.hop_sum += kl * kl + kr * kr;
+            self.hop_count += 1;
 
-            if self.block_buf.len() >= self.block_size {
-                self.flush_block();
+            if self.hop_count >= self.hop_size {
+                self.flush_hop();
             }
         }
     }
 
-    /// Flush the current partial block and record its mean-square.
-    fn flush_block(&mut self) {
-        if self.block_buf.is_empty() {
+    /// Finalise the current 100 ms sub-block and, once 400 ms has elapsed,
+    /// record a new 75%-overlapping 400 ms block.
+    fn flush_hop(&mut self) {
+        if self.hop_count == 0 {
             return;
         }
-        let mean_sq: f64 = self.block_buf.iter().sum::<f64>() / self.block_buf.len() as f64;
-        self.block_buf.clear();
+        let hop_ms = self.hop_sum / self.hop_count as f64;
+        self.hop_sum = 0.0;
+        self.hop_count = 0;
 
-        // Keep ~8 blocks for 3 s window (8 × 400 ms = 3.2 s)
-        if self.block_history.len() >= 8 {
-            self.block_history.pop_front();
+        if self.hop_history.len() >= SHORT_TERM_HOPS {
+            self.hop_history.pop_front();
         }
-        self.block_history.push_back(mean_sq);
-        self.integrated_blocks.push(mean_sq);
+        self.hop_history.push_back(hop_ms);
+
+        if self.hop_history.len() >= BLOCK_HOPS {
+            let block_ms: f64 =
+                self.hop_history.iter().rev().take(BLOCK_HOPS).sum::<f64>() / BLOCK_HOPS as f64;
+            self.integrated_blocks.push(block_ms);
+        }
     }
 
-    /// Momentary loudness (LUFS) — last 400 ms block.
+    /// Momentary loudness (LUFS) — latest 400 ms block (updated every 100 ms).
     ///
-    /// Returns `f32::NEG_INFINITY` if no complete block has been measured.
+    /// Returns `f32::NEG_INFINITY` if no complete 400 ms block has been measured.
     pub fn momentary(&self) -> f32 {
-        match self.block_history.back().copied() {
+        match self.integrated_blocks.last().copied() {
             Some(ms) => mean_sq_to_lufs(ms),
             None => f32::NEG_INFINITY,
         }
     }
 
-    /// Short-term loudness (LUFS) — last ~3 s (up to 8 × 400 ms blocks).
+    /// Short-term loudness (LUFS) — last 3 s (up to 30 × 100 ms sub-blocks).
     ///
-    /// Returns `f32::NEG_INFINITY` if no complete block has been measured.
+    /// Returns `f32::NEG_INFINITY` if no complete 400 ms block has been measured.
     pub fn short_term(&self) -> f32 {
-        if self.block_history.is_empty() {
+        if self.hop_history.len() < BLOCK_HOPS {
             return f32::NEG_INFINITY;
         }
-        let mean_sq: f64 = self.block_history.iter().sum::<f64>() / self.block_history.len() as f64;
+        let mean_sq: f64 = self.hop_history.iter().sum::<f64>() / self.hop_history.len() as f64;
         mean_sq_to_lufs(mean_sq)
     }
 
@@ -399,8 +417,9 @@ impl LufsMeter {
         self.kw_r.reset();
         self.tp_l.reset();
         self.tp_r.reset();
-        self.block_buf.clear();
-        self.block_history.clear();
+        self.hop_sum = 0.0;
+        self.hop_count = 0;
+        self.hop_history.clear();
         self.integrated_blocks.clear();
     }
 
@@ -525,5 +544,69 @@ mod tests {
         meter.reset();
         assert!(meter.momentary().is_infinite());
         assert!(meter.integrated().is_infinite());
+    }
+
+    #[test]
+    fn integrated_uses_overlapping_100ms_hop_blocks() {
+        // BS.1770-4 forms a 400 ms gating block every 100 ms (75% overlap).
+        // Over 1.0 s at 48 kHz there are 7 complete blocks:
+        // [0..0.4], [0.1..0.5], ..., [0.6..1.0].
+        let sr = 48000.0f32;
+        let sig = sine(1000.0, sr, sr as usize);
+        let mut meter = LufsMeter::new(sr);
+        meter.push_samples(&sig, &sig);
+        assert_eq!(meter.integrated_blocks.len(), 7);
+
+        // On pulsed/decaying material, 75%-overlapping blocks catch peaks
+        // regardless of 100 ms alignment, whereas end-to-end 400 ms blocks
+        // depend strongly on phase relative to the 400 ms boundary.
+        // Place a 200 ms burst at t = 0.3 s..0.5 s (straddling the 0.4 s
+        // boundary) inside a 2.0 s window vs at t = 0.4 s..0.6 s.
+        let make_burst = |start_ms: usize| {
+            let n = (sr * 2.0) as usize;
+            let start = (sr * start_ms as f32 / 1000.0) as usize;
+            let len = (sr * 0.2) as usize;
+            let mut buf = vec![0.0f32; n];
+            for i in 0..len {
+                let env = (1.0 - i as f32 / len as f32).powi(2);
+                buf[start + i] = env * (2.0 * PI * 1000.0 * i as f32 / sr).sin() * 0.5;
+            }
+            buf
+        };
+
+        let a = make_burst(300);
+        let b = make_burst(400);
+        let mut ma = LufsMeter::new(sr);
+        let mut mb = LufsMeter::new(sr);
+        ma.push_samples(&a, &a);
+        mb.push_samples(&b, &b);
+
+        let diff = (ma.integrated() - mb.integrated()).abs();
+        assert!(
+            diff < 0.05,
+            "100 ms shift should not skew integrated LUFS: {} vs {} (diff {:.3} dB)",
+            ma.integrated(),
+            mb.integrated(),
+            diff
+        );
+    }
+
+    #[test]
+    fn steady_1khz_calibration() {
+        // Stereo 1 kHz sine with amplitude 10^(-23/20) on both channels
+        // (EBU Tech 3341 test 1): integrated loudness is -23.0 LUFS (±0.2 LU).
+        let sr = 48000.0f32;
+        let amp = 10.0_f32.powf(-23.0 / 20.0);
+        let sig: Vec<f32> = sine(1000.0, sr, (sr * 3.0) as usize)
+            .into_iter()
+            .map(|s| s * amp)
+            .collect();
+        let mut meter = LufsMeter::new(sr);
+        meter.push_samples(&sig, &sig);
+        let lufs = meter.integrated();
+        assert!(
+            (lufs - (-23.0)).abs() < 0.2,
+            "expected -23.0 LUFS ±0.2, got {lufs:.3}"
+        );
     }
 }
