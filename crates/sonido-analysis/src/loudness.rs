@@ -147,36 +147,112 @@ impl KWeightFilter {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  True-peak oversampled detector (4×)
+//  True-peak oversampled detector (4× polyphase interpolating FIR)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// True-peak detector with 4× linear interpolation.
+/// Half-width of the 4× Kaiser-windowed sinc interpolation kernel (`2 * TP_HALF = 24` taps/phase).
+const TP_HALF: usize = 12;
+/// Full tap count per polyphase branch (96-tap prototype across 4 phases).
+const TP_TAPS: usize = TP_HALF * 2;
+
+/// Phase +1/4 taps of a 4× Kaiser-windowed (β = 6.0) sinc interpolator,
+/// normalised to unity DC gain. Phase +3/4 is the exact reverse of this table.
 ///
-/// Linear interpolation between samples is a simple but reasonable
-/// approximation of the ideal bandlimited 4× oversampled peak detector
-/// described in BS.1770 Annex 2.
+/// Frequency response (48 kHz base / 192 kHz oversampled):
+/// - Passband (0–20 kHz) ripple: < ±0.01 dB
+/// - Stopband (≥ 28 kHz) attenuation: ≥ 63 dB (BS.1770-4 Annex 2 asks ≥ 50 dB)
+#[allow(clippy::excessive_precision)]
+const TP_PHASE1: [f32; TP_TAPS] = [
+    -0.0007218776,
+    0.0017581374,
+    -0.0035112612,
+    0.0062584830,
+    -0.0103527133,
+    0.0162766418,
+    -0.0247751865,
+    0.0371955970,
+    -0.0564782177,
+    0.0908101198,
+    -0.1748245158,
+    0.8994688495,
+    0.2969842524,
+    -0.1213393689,
+    0.0707828414,
+    -0.0456732318,
+    0.0303689755,
+    -0.0201405101,
+    0.0130480025,
+    -0.0081110901,
+    0.0047407337,
+    -0.0025291872,
+    0.0011654843,
+    -0.0004009580,
+];
+
+/// First half of the symmetric +2/4 (half-sample) phase taps (`h[23 - j] == h[j]`),
+/// normalised to unity DC gain.
+#[allow(clippy::excessive_precision)]
+const TP_PHASE2_HALF: [f32; TP_HALF] = [
+    -0.0007745157,
+    0.0020386502,
+    -0.0042312239,
+    0.0077234268,
+    -0.0129829320,
+    0.0206350431,
+    -0.0316121944,
+    0.0475307380,
+    -0.0717455141,
+    0.1129663488,
+    -0.2033595118,
+    0.6338116848,
+];
+
+/// True-peak detector with 4× polyphase FIR interpolation (ITU-R BS.1770-4 Annex 2).
+///
+/// Evaluates the exact input sample (phase 0) and three bandlimited fractional
+/// phases (+1/4, +2/4, +3/4) via a 96-tap (24 taps/phase) Kaiser-windowed sinc
+/// polyphase filter so inter-sample peaks between discrete samples are detected
+/// accurately across the full 0–20 kHz audio band.
 #[derive(Debug, Clone)]
 struct TruePeakDetector {
-    prev: f32,
+    buf: [f32; TP_TAPS],
     peak: f32,
 }
 
 impl TruePeakDetector {
     fn new() -> Self {
         Self {
-            prev: 0.0,
+            buf: [0.0; TP_TAPS],
             peak: 0.0,
         }
     }
 
+    #[inline]
     fn push(&mut self, x: f32) {
-        // 4 sub-samples via linear interpolation between prev and x
-        for i in 1..=4 {
-            let t = i as f32 / 4.0;
-            let interp = self.prev + t * (x - self.prev);
-            self.peak = self.peak.max(interp.abs());
+        // Phase 0: exact sample peak (zero latency on impulses and trailing edges).
+        let mut peak = self.peak.max(x.abs());
+
+        self.buf.copy_within(1.., 0);
+        self.buf[TP_TAPS - 1] = x;
+
+        // Evaluate phases +1/4, +2/4, and +3/4 in a single symmetric pass.
+        // Because phase +3/4 is the reverse of phase +1/4 and phase +2/4 is
+        // symmetric, all three phases fold into TP_HALF (12) iterations.
+        let mut y1 = 0.0_f32;
+        let mut y2 = 0.0_f32;
+        let mut y3 = 0.0_f32;
+        for j in 0..TP_HALF {
+            let a = self.buf[j];
+            let b = self.buf[TP_TAPS - 1 - j];
+            let c1 = TP_PHASE1[j];
+            let c3 = TP_PHASE1[TP_TAPS - 1 - j];
+            y1 += a * c1 + b * c3;
+            y3 += b * c1 + a * c3;
+            y2 += (a + b) * TP_PHASE2_HALF[j];
         }
-        self.prev = x;
+
+        peak = peak.max(y1.abs()).max(y2.abs()).max(y3.abs());
+        self.peak = peak;
     }
 
     fn peak_linear(&self) -> f32 {
@@ -184,7 +260,7 @@ impl TruePeakDetector {
     }
 
     fn reset(&mut self) {
-        self.prev = 0.0;
+        self.buf.fill(0.0);
         self.peak = 0.0;
     }
 }
@@ -607,6 +683,77 @@ mod tests {
         assert!(
             (lufs - (-23.0)).abs() < 0.2,
             "expected -23.0 LUFS ±0.2, got {lufs:.3}"
+        );
+    }
+
+    #[test]
+    fn true_peak_detects_intersample_peak() {
+        // A full-scale fs/4 (12 kHz at 48 kHz) sine sampled at π/4 + k·π/2
+        // only ever hits ±1/√2 (-3.01 dBFS) at the sample instants, while the
+        // continuous waveform reaches ±1.0 (0.00 dBTP) halfway between samples.
+        // Linear interpolation cannot exceed the sample peak (-3.01 dBFS);
+        // a 4× interpolating filter recovers 0.00 dBTP.
+        let sr = 48000.0f32;
+        let n = 4800;
+        let fade = 400;
+        let sig: Vec<f32> = (0..n)
+            .map(|i| {
+                let mut w = 1.0_f32;
+                if i < fade {
+                    w = 0.5 - 0.5 * (PI * i as f32 / fade as f32).cos();
+                } else if i >= n - fade {
+                    w = 0.5 - 0.5 * (PI * (n - 1 - i) as f32 / fade as f32).cos();
+                }
+                w * (2.0 * PI * 12000.0 * i as f32 / sr + PI / 4.0).sin()
+            })
+            .collect();
+
+        let sample_peak = sig.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+        let sample_peak_db = 20.0 * sample_peak.log10();
+        assert!(
+            sample_peak_db < -2.9,
+            "sample peak should be ≈ -3.01 dBFS, got {sample_peak_db:.3}"
+        );
+
+        let mut meter = LufsMeter::new(sr);
+        meter.push_samples(&sig, &sig);
+        let tp = meter.true_peak_dbtp();
+        assert!(
+            tp.abs() < 0.05,
+            "4× interpolating true peak of unit fs/4 sine should be ≈ 0.00 dBTP, got {tp:.3}"
+        );
+
+        // Scaled by √2 so samples hit ±1.0 (0.0 dBFS): true peak is +3.01 dBTP.
+        let hot: Vec<f32> = sig.iter().map(|&x| x * core::f32::consts::SQRT_2).collect();
+        meter.reset();
+        meter.push_samples(&hot, &hot);
+        let tp_hot = meter.true_peak_dbtp();
+        assert!(
+            (tp_hot - 3.0103).abs() < 0.05,
+            "expected ≈ +3.01 dBTP on +3 dB ISP signal, got {tp_hot:.3}"
+        );
+    }
+
+    #[test]
+    fn true_peak_unit_impulse_and_reset() {
+        let mut meter = LufsMeter::new(48000.0);
+        let mut imp = vec![0.0_f32; 64];
+        imp[32] = 1.0;
+        meter.push_samples(&imp, &imp);
+        let tp = meter.true_peak_dbtp();
+        assert!(
+            tp.abs() < 0.01,
+            "unit impulse true peak should be 0.00 dBTP, got {tp:.4}"
+        );
+
+        // After reset, prior history in the FIR buffer must not leak into silence.
+        meter.reset();
+        let silence = vec![0.0_f32; 64];
+        meter.push_samples(&silence, &silence);
+        assert!(
+            meter.true_peak_dbtp() <= -199.0,
+            "reset should clear true-peak FIR state, got {}",
+            meter.true_peak_dbtp()
         );
     }
 }
