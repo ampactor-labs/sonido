@@ -284,7 +284,12 @@ impl Arpeggiator {
         }
         Self::insert_sorted(&mut self.phys_notes, &mut self.phys_len, note, velocity);
         if self.latch {
-            Self::insert_sorted(&mut self.latched_notes, &mut self.latched_len, note, velocity);
+            Self::insert_sorted(
+                &mut self.latched_notes,
+                &mut self.latched_len,
+                note,
+                velocity,
+            );
         }
         if self.active_pool().len() == 1 && self.enabled {
             self.step_index = 0;
@@ -345,7 +350,10 @@ impl Arpeggiator {
         self.sample_pos += frames as f32;
 
         // Release gate if we crossed gate_off_sample inside this block.
-        if self.gate_active && prev_pos < self.gate_off_sample && self.sample_pos >= self.gate_off_sample {
+        if self.gate_active
+            && prev_pos < self.gate_off_sample
+            && self.sample_pos >= self.gate_off_sample
+        {
             written += self.flush_sounding(&mut out[written..]);
         }
 

@@ -121,10 +121,11 @@ impl PluckVoice {
         self.released = false;
         self.lp_state = 0.0;
 
-        let period = (self.sample_rate / self.base_freq)
-            .clamp(4.0, (MAX_PLUCK_DELAY - 4) as f32) as usize;
+        let period =
+            (self.sample_rate / self.base_freq).clamp(4.0, (MAX_PLUCK_DELAY - 4) as f32) as usize;
         let vel = (f32::from(velocity) / 127.0).clamp(0.05, 1.0);
-        let pick_delay = ((period as f32 * self.pick_pos) as usize).clamp(1, period.saturating_sub(1).max(1));
+        let pick_delay =
+            ((period as f32 * self.pick_pos) as usize).clamp(1, period.saturating_sub(1).max(1));
 
         // Fill one string period with DC-removed, brightness-filtered, pick-combed noise.
         self.buf.fill(0.0);
@@ -172,8 +173,8 @@ impl PluckVoice {
             self.base_freq
         };
         // Subtract ~0.5 sample group delay from the 1-pole loop filter for accurate tuning.
-        let delay_samples = (self.sample_rate / freq.max(24.0) - 0.5)
-            .clamp(3.0, (MAX_PLUCK_DELAY - 3) as f32);
+        let delay_samples =
+            (self.sample_rate / freq.max(24.0) - 0.5).clamp(3.0, (MAX_PLUCK_DELAY - 3) as f32);
 
         let r_pos = self.write_pos as f32 - delay_samples + MAX_PLUCK_DELAY as f32;
         let idx0 = (r_pos as usize) % MAX_PLUCK_DELAY;

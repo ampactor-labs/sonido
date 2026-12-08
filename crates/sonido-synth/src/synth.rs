@@ -710,8 +710,9 @@ impl<const VOICES: usize> PolyphonicSynth<VOICES> {
         let lfo2_val = self.lfo2.advance();
 
         // Apply LFO + pitch-bend modulation via Voice external mod fields
-        let pitch_mod =
-            lfo1_val * self.lfo1_to_pitch + lfo2_val * self.lfo2_to_pitch + self.pitch_bend_semitones;
+        let pitch_mod = lfo1_val * self.lfo1_to_pitch
+            + lfo2_val * self.lfo2_to_pitch
+            + self.pitch_bend_semitones;
         let filter_mod = lfo1_val * self.lfo1_to_filter + lfo2_val * self.lfo2_to_filter;
 
         for voice in self.voices.voices_mut() {
@@ -729,8 +730,9 @@ impl<const VOICES: usize> PolyphonicSynth<VOICES> {
         let lfo1_val = self.lfo1.advance();
         let lfo2_val = self.lfo2.advance();
 
-        let pitch_mod =
-            lfo1_val * self.lfo1_to_pitch + lfo2_val * self.lfo2_to_pitch + self.pitch_bend_semitones;
+        let pitch_mod = lfo1_val * self.lfo1_to_pitch
+            + lfo2_val * self.lfo2_to_pitch
+            + self.pitch_bend_semitones;
         let filter_mod = lfo1_val * self.lfo1_to_filter + lfo2_val * self.lfo2_to_filter;
 
         for voice in self.voices.voices_mut() {

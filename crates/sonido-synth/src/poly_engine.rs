@@ -614,7 +614,11 @@ impl ModalVoice {
             exc += n * (motion - 0.15) * bow_e * 0.022;
         }
         let y = self.bank.process(exc);
-        if !self.mallet.is_active() && !self.held && !self.bow_env.is_active() && self.bank.is_silent() {
+        if !self.mallet.is_active()
+            && !self.held
+            && !self.bow_env.is_active()
+            && self.bank.is_silent()
+        {
             self.active = false;
         }
         y
@@ -816,7 +820,9 @@ impl<const N: usize> MultiSynth<N> {
             wt_detune: 8.0,
             voice_norm: core::f32::consts::FRAC_1_SQRT_2,
         };
-        synth.analog.set_allocation_mode(VoiceAllocationMode::OldestNote);
+        synth
+            .analog
+            .set_allocation_mode(VoiceAllocationMode::OldestNote);
         synth.analog.set_lfo2_rate(0.35);
         synth.analog.set_lfo2_waveform(LfoWaveform::Sine);
         synth.load_patch(FACTORY_PATCHES[0]);
@@ -893,7 +899,14 @@ impl<const N: usize> MultiSynth<N> {
                 mod_sustain,
             } => {
                 for v in &mut self.fm_voices {
-                    v.configure(&patch, algorithm, ratios, indices, mod_decay_ms, mod_sustain);
+                    v.configure(
+                        &patch,
+                        algorithm,
+                        ratios,
+                        indices,
+                        mod_decay_ms,
+                        mod_sustain,
+                    );
                 }
             }
             PatchConfig::Modal { model, bowable } => {
@@ -1008,22 +1021,42 @@ impl<const N: usize> MultiSynth<N> {
         match self.engine {
             EngineKind::Analog => self.analog.note_on(note, velocity),
             EngineKind::Fm4Op => {
-                let idx = Self::pick_slot(&self.fm_voices, |v| v.active, |v| v.note, |v| v.age, note);
+                let idx =
+                    Self::pick_slot(&self.fm_voices, |v| v.active, |v| v.note, |v| v.age, note);
                 self.fm_voices[idx].age = age;
                 self.fm_voices[idx].note_on(note, velocity);
             }
             EngineKind::Modal => {
-                let idx = Self::pick_slot(&self.modal_voices, |v| v.active, |v| v.note, |v| v.age, note);
+                let idx = Self::pick_slot(
+                    &self.modal_voices,
+                    |v| v.active,
+                    |v| v.note,
+                    |v| v.age,
+                    note,
+                );
                 self.modal_voices[idx].age = age;
-                self.modal_voices[idx].note_on(note, velocity, self.modal_model, self.timbre, self.motion);
+                self.modal_voices[idx].note_on(
+                    note,
+                    velocity,
+                    self.modal_model,
+                    self.timbre,
+                    self.motion,
+                );
             }
             EngineKind::Wavetable => {
-                let idx = Self::pick_slot(&self.wt_voices, |v| v.active, |v| v.note, |v| v.age, note);
+                let idx =
+                    Self::pick_slot(&self.wt_voices, |v| v.active, |v| v.note, |v| v.age, note);
                 self.wt_voices[idx].age = age;
                 self.wt_voices[idx].note_on(note, velocity);
             }
             EngineKind::Pluck => {
-                let idx = Self::pick_slot(&self.pluck_voices, |v| v.is_active(), |v| v.note(), |v| v.age(), note);
+                let idx = Self::pick_slot(
+                    &self.pluck_voices,
+                    |v| v.is_active(),
+                    |v| v.note(),
+                    |v| v.age(),
+                    note,
+                );
                 self.pluck_voices[idx].set_age(age);
                 self.pluck_voices[idx].set_brightness(self.timbre);
                 self.pluck_voices[idx].set_damping(self.motion);
@@ -1209,8 +1242,8 @@ impl<const N: usize> MultiSynth<N> {
     #[inline]
     fn voice_pan(idx: usize) -> (f32, f32) {
         // Gentle alternating stereo spread across voice slots (~±35%).
-        let pan = if idx.is_multiple_of(2) { -0.35 } else { 0.35 }
-            * (0.5 + 0.5 * ((idx / 2) % 2) as f32);
+        let pan =
+            if idx.is_multiple_of(2) { -0.35 } else { 0.35 } * (0.5 + 0.5 * ((idx / 2) % 2) as f32);
         let angle = (pan + 1.0) * core::f32::consts::FRAC_PI_4;
         let (s, c) = libm::sincosf(angle);
         (c, s)
@@ -1224,7 +1257,10 @@ impl<const N: usize> MultiSynth<N> {
         note: u8,
     ) -> usize {
         // 1. Retrigger same note if already active
-        if let Some(i) = voices.iter().position(|v| is_active(v) && get_note(v) == note) {
+        if let Some(i) = voices
+            .iter()
+            .position(|v| is_active(v) && get_note(v) == note)
+        {
             return i;
         }
         // 2. First idle voice
