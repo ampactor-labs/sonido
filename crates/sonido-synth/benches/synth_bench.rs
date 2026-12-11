@@ -5,8 +5,8 @@
 
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use sonido_synth::{
-    AdsrEnvelope, MonophonicSynth, Oscillator, OscillatorWaveform, PolyphonicSynth,
-    VoiceAllocationMode,
+    AdsrEnvelope, FACTORY_PATCHES, MonophonicSynth, MultiSynth, Oscillator, OscillatorWaveform,
+    PolyphonicSynth, VoiceAllocationMode,
 };
 
 const SAMPLE_RATE: f32 = 48000.0;
@@ -498,6 +498,31 @@ fn bench_voice_scaling(c: &mut Criterion) {
     group.finish();
 }
 
+// ============================================================================
+// MultiSynth benchmarks
+// ============================================================================
+
+/// Every factory patch in a four-voice `MultiSynth`, four notes of a chord sounding, rendered a
+/// block of 128 at a time (2.67 ms at 48 kHz).
+fn bench_multisynth_patches(c: &mut Criterion) {
+    let mut group = c.benchmark_group("MultiSynth4/128");
+    for patch in FACTORY_PATCHES {
+        let mut synth: Box<MultiSynth<4>> = Box::new(MultiSynth::new(SAMPLE_RATE));
+        synth.load_patch(*patch);
+        for note in [48, 55, 60, 64] {
+            synth.note_on(note, 100);
+        }
+        let (mut left, mut right) = ([0.0f32; 128], [0.0f32; 128]);
+        group.bench_function(patch.name, |b| {
+            b.iter(|| {
+                synth.process_block(&mut left, &mut right);
+                black_box((left[127], right[127]))
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_oscillator_waveforms,
@@ -513,6 +538,7 @@ criterion_group!(
     bench_polyphonic_synth_voice_allocation,
     bench_polyphonic_synth_with_lfo,
     bench_voice_scaling,
+    bench_multisynth_patches,
 );
 
 criterion_main!(benches);

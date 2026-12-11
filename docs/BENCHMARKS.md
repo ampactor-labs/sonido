@@ -228,6 +228,43 @@ python3 scripts/update_cycle_table.py crates/sonido-daisy/bench.log
 
 `scripts/update_cycle_table.py` reads every `rig=<name> mean=… worst=…` line, rewrites each `EFFECT_CYCLES` entry to that effect's worst block rounded up to the next 1,000 cycles (keeping the exact figure in the row's comment), and stamps today's date into the module docs. It stops if the log lacks an effect in the table or names one the table lacks. The USB-serial output (DFU flash, no probe) carries only the bare-kernel pass, so it cannot feed the script. `EFFECT_SDRAM` (each effect's heap as the registry builds it) is measured on the host and kept by hand.
 
+### MultiSynth on a Cortex-A35, measured on an R36S handheld
+
+Measured 2026-12-10 on an R36S clone (Rockchip RK3326: four Cortex-A35 cores, the clock pinned by
+the `performance` governor, 1.25 GHz when read), Linux 5.10, on one core, by `band_cost` in the
+game Treaty (`accord/sound/examples/band_cost.rs` in `sonofagoose/treaty`), cross-built for
+`aarch64-unknown-linux-gnu` with rustc's release profile. Each factory patch plays in a
+`MultiSynth<4>`, silent or with one, two or four notes of a chord (MIDI 48, 55, 60, 67) let go and
+struck again on every beat at 96 a minute, for ten seconds, rendered with `process_block` in blocks
+of 128 frames at 48 kHz (2,667 µs each), a block split where a beat falls inside it. Microseconds a
+block; "middle" is the median block, "slowest" the slowest of the 3,750.
+
+| # | Patch | Engine | Silent | 1 note | 2 notes | 4 notes | 4 notes, slowest | 4 notes, before |
+|---|---|---|---|---|---|---|---|---|
+| 0 | JUNO WARM | Analog | 35 | 341 | 342 | 340 | 574 | 345 |
+| 1 | ACID SQUELCH | Analog | 35 | 178 | 222 | 219 | 379 | 221 |
+| 2 | SUPERSAW | Analog | 35 | 377 | 379 | 377 | 646 | 384 |
+| 3 | SUB VELVET | Analog | 35 | 243 | 243 | 240 | 427 | 241 |
+| 4 | DX GLASS EP | FM, four operators | 12 | 62 | 114 | 217 | 379 | 270 |
+| 5 | IRON BELL | FM, four operators | 12 | 62 | 115 | 221 | 457 | 271 |
+| 6 | FM PLUCK BASS | FM, four operators | 12 | 61 | 112 | 215 | 387 | 262 |
+| 7 | VIBRAPHONE | Modal | 13 | 27 | 42 | 71 | 227 | 114 |
+| 8 | CRYSTAL BOWL | Modal | 13 | 36 | 59 | 106 | 191 | 147 |
+| 9 | KALIMBA | Modal | 13 | 27 | 42 | 71 | 167 | 114 |
+| 10 | VOCAL MORPH | Wavetable | 10 | 65 | 149 | 316 | 581 | 320 |
+| 11 | SILK HARP | Pluck | 16 | 48 | 81 | 147 | 264 | 181 |
+
+"Before" is the same run at four notes with `process_stereo` called once a sample, before each
+voice slot's stereo place was worked out once and the sounding voices were counted as they are
+rendered (each sample used to work out every voice's place with `sincosf` and pass over every voice
+again to count them). The modal and pluck patches gain the most (a third less at four notes), the
+FM patches a fifth; the analog patches and VOCAL MORPH spend their time in their voices and are
+unchanged.
+
+The analog patches cost the same at one note as at four: a note struck on every beat, with these
+releases, keeps all four voices sounding. At this clock a block of 128 frames gives the sound 2,667
+µs; a game that renders other sound beside the synth should count on the slowest column.
+
 ### Stereo, oversampling, chain
 
 From `effects_bench` (256-frame blocks; mono groups through `process_block`, stereo groups through `process_block_stereo`):
