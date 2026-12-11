@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`MultiSynth::process_block`** renders a block, sample for sample the same as `process_stereo` called once for each (tested for every factory patch, across uneven blocks with notes changing between them).
+- **`MultiSynth` never asks for memory once built**, tested under a counting allocator: notes struck and let go, every factory patch loaded in turn, blocks rendered (`crates/sonido-synth/tests/no_alloc.rs`).
+- **A benchmark of every factory patch** in a four-voice `MultiSynth` (`MultiSynth4/128` in `synth_bench`), and the first measures of it on ARM, a Cortex-A35 handheld, in `docs/BENCHMARKS.md`.
+
+### Changed
+- **`MultiSynth` renders a third faster on a Cortex-A35 for its modal and pluck patches, and a fifth for its FM ones**: each voice slot's place in the stereo field is worked out once when the synth is built rather than with `sincosf` for every voice and sample, and the sounding voices are counted as they are rendered rather than in a second pass every sample. The output is unchanged.
+
 ### Fixed
 - **The pedal's bootloader request now holds**: `sonido pedal update` and holding both footswitches at power-on left the Daisy bootloader in DFU for only its usual 2.5 s, because the stay-in-DFU word went into the D-cache and the reset discarded it. `configure_mpu` now maps backup SRAM non-cacheable (MPU Region 2, as libDaisy does), and `sonido_daisy::bootloader::enter_daisy_bootloader()` cleans the word's cache line before the reset. The bootloader now waits until firmware is flashed.
 

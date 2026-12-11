@@ -792,6 +792,8 @@ pub struct MultiSynth<const N: usize> {
     wt_detune: f32,
     /// Smoothed polyphonic headroom scalar so 1 note and 8-voice chords stay properly gain-staged.
     voice_norm: f32,
+    /// Each voice slot's place in the stereo field, `(left, right)`, worked out once.
+    pans: [(f32, f32); N],
 }
 
 impl<const N: usize> MultiSynth<N> {
@@ -819,6 +821,7 @@ impl<const N: usize> MultiSynth<N> {
             wt_bank: WavetableBank::Vocal,
             wt_detune: 8.0,
             voice_norm: core::f32::consts::FRAC_1_SQRT_2,
+            pans: core::array::from_fn(Self::voice_pan),
         };
         synth
             .analog
@@ -1129,27 +1132,34 @@ impl<const N: usize> MultiSynth<N> {
     }
 
     /// Render one stereo sample `(left, right)`.
+    ///
+    /// The voices still sounding are counted as they are rendered (a voice only ever falls silent
+    /// inside its own render), so the headroom below needs no second pass over them.
     #[inline]
     pub fn process_stereo(&mut self) -> (f32, f32) {
         let (mut l, mut r) = (0.0f32, 0.0f32);
-        match self.engine {
+        let active = match self.engine {
             EngineKind::Analog => {
                 let (al, ar) = self.analog.process_stereo();
                 l = al;
                 r = ar;
+                self.analog.active_voice_count()
             }
             EngineKind::Fm4Op => {
-                for (i, v) in self.fm_voices.iter_mut().enumerate() {
+                let mut active = 0;
+                for (v, &(pl, pr)) in self.fm_voices.iter_mut().zip(&self.pans) {
                     if v.active {
                         let s = v.process(self.timbre, self.motion, self.pitch_bend);
-                        let (pl, pr) = Self::voice_pan(i);
                         l += s * pl;
                         r += s * pr;
+                        active += usize::from(v.active);
                     }
                 }
+                active
             }
             EngineKind::Modal => {
-                for (i, v) in self.modal_voices.iter_mut().enumerate() {
+                let mut active = 0;
+                for (v, &(pl, pr)) in self.modal_voices.iter_mut().zip(&self.pans) {
                     if v.active {
                         let s = v.process(
                             self.modal_model,
@@ -1157,13 +1167,15 @@ impl<const N: usize> MultiSynth<N> {
                             self.modal_bowable,
                             self.pitch_bend,
                         );
-                        let (pl, pr) = Self::voice_pan(i);
                         l += s * pl;
                         r += s * pr;
+                        active += usize::from(v.active);
                     }
                 }
+                active
             }
             EngineKind::Wavetable => {
+                let mut active = 0;
                 for v in &mut self.wt_voices {
                     if v.active {
                         let (vl, vr) = v.process_stereo(
@@ -1175,20 +1187,24 @@ impl<const N: usize> MultiSynth<N> {
                         );
                         l += vl;
                         r += vr;
+                        active += usize::from(v.active);
                     }
                 }
+                active
             }
             EngineKind::Pluck => {
-                for (i, v) in self.pluck_voices.iter_mut().enumerate() {
+                let mut active = 0;
+                for (v, &(pl, pr)) in self.pluck_voices.iter_mut().zip(&self.pans) {
                     if v.is_active() {
                         let s = v.process();
-                        let (pl, pr) = Self::voice_pan(i);
                         l += s * pl;
                         r += s * pr;
+                        active += usize::from(v.is_active());
                     }
                 }
+                active
             }
-        }
+        };
         // Smooth dynamic polyphony gain staging (table lookup, zero per-sample sqrt):
         // keeps single notes punchy while preventing stacked 6–8 voice chords from
         // overloading downstream FX rigs.
@@ -1203,7 +1219,7 @@ impl<const N: usize> MultiSynth<N> {
             0.377_964_47,
             0.353_553_38,
         ];
-        let active = self.active_voice_count();
+        debug_assert_eq!(active, self.active_voice_count());
         let target_norm = if active < INV_SQRT.len() {
             INV_SQRT[active]
         } else {
@@ -1212,6 +1228,15 @@ impl<const N: usize> MultiSynth<N> {
         self.voice_norm += (target_norm - self.voice_norm) * 0.002;
         let g = self.patch.gain * self.voice_norm * 0.92;
         (l * g, r * g)
+    }
+
+    /// Render a block: `left` and `right` filled, the shorter of the two setting its length, sample
+    /// for sample the same as [`process_stereo`](Self::process_stereo) called once for each.
+    /// Nothing in it asks for memory.
+    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            (*l, *r) = self.process_stereo();
+        }
     }
 
     fn apply_analog_macros(&mut self) {
@@ -1279,6 +1304,40 @@ impl<const N: usize> MultiSynth<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_is_the_same_as_its_samples_rendered_one_at_a_time() {
+        for patch in FACTORY_PATCHES {
+            let mut one: MultiSynth<4> = MultiSynth::new(48_000.0);
+            let mut block: MultiSynth<4> = MultiSynth::new(48_000.0);
+            for s in [&mut one, &mut block] {
+                s.load_patch(*patch);
+                s.note_on(48, 100);
+                s.note_on(55, 90);
+                s.note_on(60, 80);
+            }
+            // blocks of uneven length, a note let go and another struck between them
+            let (mut left, mut right) = ([0.0f32; 128], [0.0f32; 128]);
+            for (k, len) in [128, 77, 128, 1, 64, 128].into_iter().enumerate() {
+                if k == 2 {
+                    for s in [&mut one, &mut block] {
+                        s.note_off(55);
+                        s.note_on(67, 110);
+                    }
+                }
+                block.process_block(&mut left[..len], &mut right[..len]);
+                for i in 0..len {
+                    let (l, r) = one.process_stereo();
+                    assert_eq!(
+                        (l.to_bits(), r.to_bits()),
+                        (left[i].to_bits(), right[i].to_bits()),
+                        "patch {}, block {k}, sample {i}",
+                        patch.name
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn all_twelve_factory_patches_render_clean_stereo_audio() {
