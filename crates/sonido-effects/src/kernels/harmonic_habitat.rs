@@ -838,6 +838,108 @@ mod tests {
         assert!((kernel.tracked_frequency_hz() - DEFAULT_ROOT_HZ).abs() < 1.0);
     }
 
+    /// With harmonicity at zero the modal bank is out of the path: the
+    /// tracking setting changes nothing, and the effect is its plain reverb.
+    #[test]
+    fn harmonicity_zero_is_the_plain_reverb() {
+        let run = |tracking_pct: f32| {
+            let mut kernel = HarmonicHabitatKernel::new(48_000.0);
+            let params = HarmonicHabitatParams {
+                harmonicity_pct: 0.0,
+                tracking_pct,
+                mix_pct: 100.0,
+                ..Default::default()
+            };
+            (0..24_000)
+                .map(|i| {
+                    let x = sine(196.0, i, 48_000.0) * 0.3;
+                    kernel.process_stereo(x, x, &params).0
+                })
+                .collect::<Vec<f32>>()
+        };
+        assert_eq!(run(0.0), run(100.0));
+    }
+
+    /// Prints where the harmonic center lands with a guitar, at full
+    /// tracking and the default memory: held notes, a strummed chord, a
+    /// single-note line and palm mutes, clean and through the distortion's
+    /// clipping. The numbers `docs/EFFECTS_REFERENCE.md` quotes.
+    ///
+    /// ```sh
+    /// cargo test -p sonido-effects --release --lib where_the_harmonic_center_lands -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "prints a table; run with --release --nocapture"]
+    fn where_the_harmonic_center_lands() {
+        use sonido_analysis::signals::{palm_mutes, picked_notes, strummed_guitar};
+        const SR: f32 = 48_000.0;
+        const SECONDS: f32 = 6.0;
+        // One note, picked again every half second: harmonics at 1/h.
+        let held = |freq: f32| {
+            let n = (SECONDS * SR) as usize;
+            let mut out = std::vec![0.0f32; n];
+            let mut start = 0;
+            while start < n {
+                for (i, sample) in out[start..].iter_mut().enumerate() {
+                    let t = i as f32 / SR;
+                    let mut sum = 0.0;
+                    for h in 1..=12 {
+                        let tau = 0.9 / (1.0 + 0.35 * (h as f32 - 1.0));
+                        sum += libm::expf(-t / tau) / h as f32
+                            * libm::sinf(core::f32::consts::TAU * freq * h as f32 * t);
+                    }
+                    *sample += sum * (1.0 - libm::expf(-t / 0.002));
+                }
+                start += (0.5 * SR) as usize;
+            }
+            let max = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for v in &mut out {
+                *v *= 0.1 / max;
+            }
+            out
+        };
+        // A hard clipper, 30 dB in: what a distortion ahead does to the
+        // waveform's zero crossings.
+        let clipped = |x: &[f32]| -> std::vec::Vec<f32> {
+            x.iter()
+                .map(|v| (v * 31.6).clamp(-1.0, 1.0) * 0.1)
+                .collect()
+        };
+        let params = HarmonicHabitatParams {
+            tracking_pct: 100.0,
+            ..Default::default()
+        };
+        let land = |name: &str, x: &[f32]| {
+            let mut kernel = HarmonicHabitatKernel::new(SR);
+            let mut marks = std::string::String::new();
+            let (mut lo, mut hi) = (f32::MAX, 0.0f32);
+            for (i, &v) in x.iter().enumerate() {
+                let _ = kernel.process_stereo(v, v, &params);
+                let (t, hz) = (i as f32 / SR, kernel.tracked_frequency_hz());
+                if i > 0 && i % (SR as usize) == 0 && t < 3.5 {
+                    marks += &std::format!(" {hz:>4.0} Hz at {t:.0} s,");
+                }
+                if t > SECONDS - 2.0 {
+                    (lo, hi) = (lo.min(hz), hi.max(hz));
+                }
+            }
+            std::println!("{name:>34}:{marks} {lo:.0} to {hi:.0} Hz over the last 2 s");
+        };
+        for freq in [82.41f32, 110.0, 164.81, 220.0, 329.63, 440.0, 659.26] {
+            land(&std::format!("one held note, {freq:.0} Hz"), &held(freq));
+        }
+        let strum = strummed_guitar(SR, SECONDS, 0.1);
+        let line = picked_notes(SR, SECONDS, 0.1);
+        let mutes = palm_mutes(SR, SECONDS, 0.1);
+        land("strummed open E chord (82-330 Hz)", &strum);
+        land("single-note line (330-659 Hz)", &line);
+        land("palm mutes (82 and 123 Hz)", &mutes);
+        land("clipped: one held note, 110 Hz", &clipped(&held(110.0)));
+        land("clipped: strummed open E chord", &clipped(&strum));
+        land("clipped: single-note line", &clipped(&line));
+        land("clipped: palm mutes", &clipped(&mutes));
+    }
+
     #[test]
     fn reset_clears_tail() {
         let mut kernel = HarmonicHabitatKernel::new(48_000.0);

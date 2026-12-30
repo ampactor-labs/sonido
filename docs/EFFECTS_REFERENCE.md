@@ -1149,6 +1149,19 @@ Mode labels and modal ratios: "Neutral" (1, 1.5, 2, 2.25, 3, 4), "Major" (1, 5/4
 
 - **Memory**: how slowly the harmonic center follows a new pitch (glide time constant from 35 ms at 0% to about 1.2 s at 100%).
 - **Stereo Width**: M/S width of the wet signal. 0% = mono tail.
+- **Harmonicity at 0** takes the modal bank out of the path whatever Tracking is: the plain FDN reverb.
+
+**Measured** (Tracking 100%, Memory 65%; `cargo test -p sonido-effects --release --lib where_the_harmonic_center_lands -- --ignored --nocapture`). The tracker follows the rate of the waveform's upward zero crossings, so it finds one held note and not a chord's root:
+
+| Input | Harmonic center over seconds 4 to 6 |
+|-------|-------------------------------------|
+| One held note at 82, 110, 220, 330, 440 or 659 Hz | The note, within 3 Hz; it takes two to three seconds to arrive |
+| One held note at 165 Hz | 232 to 254 Hz |
+| A strummed open E chord (82 to 330 Hz) | 372 to 408 Hz |
+| A single-note line, 330 to 659 Hz, a note every 0.23 s | 608 to 649 Hz |
+| Palm mutes on 82 and 123 Hz | 201 to 204 Hz |
+
+Hard clipping ahead of the effect changes none of these. With Harmonicity at 100% the modal bank lifts a held note's fundamental in the tail by about 1 dB at the default Tracking of 60%, and by 4.3 to 4.8 dB at Tracking 100% (`docs/EMBEDDED.md`, The Habitat's Harmony).
 
 **CLI:**
 
