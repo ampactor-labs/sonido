@@ -101,7 +101,7 @@ build it from its own directory, where `.cargo/config.toml` sets the
 linker scripts (`link.x`, `defmt.x`), so a `RUSTFLAGS` variable (which replaces
 config rustflags) can't drop them. It also names the build (`SONIDO_FIRMWARE_VERSION`,
 from `git describe`, which `sonido pedal info` reports) and embeds the factory rigs.
-CI's `firmware` job builds and size-checks `sonido_pedal.bin`, and releases attach it.
+CI's `firmware` job builds and size-checks `sonido_pedal.bin` and `pedalboard.bin`, and releases attach `sonido_pedal.bin`.
 
 ```bash
 # Cross-compile check (no flash)
@@ -131,9 +131,10 @@ cargo check --examples --features alloc,platform
 | 4 | `single_effect.rs` | One kernel via `EffectSlot` + biased knob mapping, noon = default (distortion by default) | Hothouse |
 | 4 | `single_delay.rs`, `single_reverb.rs` | One kernel driven directly via `from_knobs()` | Hothouse |
 | 5 | `sonido_pedal.rs` | The pedal: a rig player (`PatchPlayer`) over the jam, the flash rig bank and the factory rigs, USB rig link, state saved to flash | Hothouse |
+| 5 | `pedalboard.rs` | The pedalboard: three pedals in a row, one per column of the panel (`sonido_platform::board`); no rigs, never touches the flash | Hothouse |
 
-Examples that need features (`required-features` in `Cargo.toml`): `sonido_pedal`
-and `single_effect` need `--features alloc,platform`; `graph_audio_test`,
+Examples that need features (`required-features` in `Cargo.toml`): `sonido_pedal`,
+`pedalboard` and `single_effect` need `--features alloc,platform`; `graph_audio_test`,
 `qspi_test`, `single_delay` and `single_reverb` need `--features alloc`.
 
 ### Modern Rust on Daisy Seed
@@ -1420,6 +1421,213 @@ player (`set_corner_param` for jam edits, `set_macro` for rig knobs).
 
 ---
 
+## The Pedalboard (Three Pedals in a Row)
+
+`examples/pedalboard.rs` is a second firmware for the same pedal, built on one rule:
+what you see is what you hear. The panel's three columns are three pedals, in the
+order the guitar passes through them, and nothing is out of sight: no pages, no
+saved sounds, no modes, no knob waiting to be caught.
+
+| Column | Toggle up | Toggle middle | Toggle down | Lower knob | Top knob |
+|--------|-----------|---------------|-------------|------------|----------|
+| Left, dirt (T1, K4, K1) | Distortion | Bitcrusher | Auto-wah | Drive, crush or sensitivity | Tone, downsample or wah frequency |
+| Middle, motion (T2, K5, K2) | Chorus | Phaser | Tremolo | Amount (fully left: off) | Speed |
+| Right, space (T3, K6, K3) | Delay | Delay into plate | Plate reverb | Mix | Delay time, or reverb length for the plate alone |
+
+| Control | Does |
+|---------|------|
+| Left footswitch | Dirt on/off, as the switch goes down. LED 1 is lit while it is on |
+| Right footswitch | Space on/off. LED 2 is lit while it is on. Turned off, the echoes and the reverb ring out |
+| Motion's lower knob | The motion pedal has no switch: it is off below 3% of the knob's travel and on from 5% |
+| Both footswitches held at power-on | The USB bootloader (DFU), for a firmware update |
+
+It powers on with the dirt and the space on. Against `sonido_pedal` it has no rig
+list, jam, A/B morph, routings or tap tempo, plays no rigs from the editor, and one
+column plays one of its three effects at a time. It never reads or writes the QSPI
+flash, so the jam, the bank rigs and the last-played rig that `sonido_pedal` saved
+are still there when that firmware is flashed back. Over USB it answers `Hello`,
+`Status` (CPU load) and `Bootloader` (`sonido pedal update` works); every rig
+request gets `Unsupported`.
+
+### Where the Code Is
+
+| Part | File |
+|------|------|
+| What each toggle position is and where each knob takes each parameter (`COLUMNS`), and the `Board` that plays it | `crates/sonido-platform/src/board.rs` |
+| The measured level trims (generated) | `crates/sonido-platform/src/board_trims.rs` |
+| The generator for those trims | `crates/sonido-platform/examples/board_trims.rs` |
+| The level tests and the tables below | `crates/sonido-platform/tests/board_levels.rs` |
+| The hardware around it: audio callback, panel, LEDs, USB | `crates/sonido-daisy/examples/pedalboard.rs` |
+
+The firmware reads the panel into a `board::Panel` at 100 Hz and hands every
+32-sample block to `Board::process`; the host-side tests drive the same `Board`, so
+what they measure is what the pedal plays.
+
+All eight effects are built once at power-on and stay loaded. Flipping a toggle or
+stomping a switch crossfades the pedal going out with the one coming in over 5 ms
+(`SmoothedParam::fast`), so the sound never drops. A dirt or motion pedal stops
+running once it is out, and starts clean when it comes back. The delay and the
+plate have their gate on the input instead: turned off, they stop hearing the
+guitar, ring out, and stop running after 1.5 s of silence.
+
+### What Each Knob Sets
+
+Fully left · noon · fully right. A knob may move more than one parameter.
+
+| Position | Lower knob | Top knob | Held |
+|----------|------------|----------|------|
+| Distortion | Drive 20 · 30 · 40 dB | Tone −12 · +1.5 · +12 dB | Soft clip, fully wet |
+| Bitcrusher | Bit depth 10 · 7 · 5 | Downsample 1 · 4 · 32 | Fully wet, no jitter |
+| Auto-wah | Sensitivity 0 · 50 · 100% | Base frequency 300 · 450 · 1000 Hz | Q 5, auto mode |
+| Chorus | Mix 0 · 50 · 50% with depth 20 · 60 · 100% | Rate 0.15 · 0.8 · 4 Hz | Two voices, no feedback |
+| Phaser | Mix 0 · 50 · 50% with feedback 0 · 30 · 75% | Rate 0.1 · 0.45 · 5 Hz | Four stages, depth 70% |
+| Tremolo | Depth 0 · 50 · 100% | Rate 1.5 · 5 · 12 Hz | Sine |
+| Delay | Mix 0 · 35 · 70% | Time 40 · 380 · 1000 ms with feedback 10 · 35 · 55% | Tone 6 kHz |
+| Delay into plate | Delay mix 0 · 35 · 70% with plate mix 0 · 25 · 50% | As the delay | Plate decay 2 s |
+| Plate reverb | Mix 0 · 35 · 100% | Decay 0.5 · 2 · 8 s | Size 50%, damping 50% |
+
+Why these ends:
+
+- **Drive starts at 20 dB.** The dirt has a footswitch, so its knob spends no travel
+  on clean: at 20 dB the peaks of a guitar at the nominal level reach the clipper.
+  The output's crest factor (peak over RMS; the dry strum's is 14.4 dB) is 12.4 dB
+  with the knob fully left, 7.7 dB at noon and 3.9 dB fully right. 40 dB is the
+  kernel's limit. Published gains run higher: a Tube Screamer's drive stage goes
+  from 12× to 118× (21.6 to 41.4 dB) and a RAT's to a nominal 67 dB.
+- **The crusher starts at 10 bits.** A guitar peaking at −20 dBFS spans 200 steps of
+  a 12-bit quantizer, which nobody hears; at 10 bits it spans 50.
+- **The delay's repeats follow its time.** The panel has no knob for them: a slap
+  and a faint second echo at 40 ms (feedback 10%), five echoes within 40 dB of the
+  first at noon, eight at one second. An MXR Carbon Copy runs from 20 to 600 ms.
+- **The auto-wah's sensitivity is scaled for a guitar** (a kernel change: at 50% a
+  pick at −20 dBFS just opens the filter to 2 kHz; before, it moved the filter about
+  90 Hz). Set it to the pickups: lower for hot humbuckers, higher for weak ones. A
+  Cry Baby sweeps 450 Hz to 1.6 kHz.
+- **The chorus tops out at 4 Hz.** A Boss CE-2's rate reaches 3.5 Hz and it mixes
+  dry and wet equally, as the amount knob does from noon up.
+- **The phaser is four stages at an even mix from noon up**, as an MXR Phase 90 is;
+  the right half of the amount knob adds feedback.
+- **The plate runs from 0.5 to 8 s.** Measured here, its tail takes 0.5, 1.9 and
+  7.5 s to fall 60 dB with the length knob fully left, at noon and fully right. An
+  EMT 140's reverb time is 0.5 to 5.5 s.
+
+The tremolo's range (1.5 to 12 Hz) was chosen without a published figure to hold it
+against.
+
+Sources read for the figures above: ElectroSmash's circuit analyses of the
+[Boss CE-2](https://www.electrosmash.com/boss-ce-2-analysis),
+[MXR Phase 90](https://www.electrosmash.com/mxr-phase90),
+[Tube Screamer](https://www.electrosmash.com/tube-screamer-analysis),
+[ProCo RAT](https://www.electrosmash.com/proco-rat) and
+[Cry Baby GCB-95](https://www.electrosmash.com/crybaby-gcb-95); a retailer's
+[Carbon Copy specifications](https://www.zzounds.com/item--MXRCC); Universal Audio's
+[EMT 140 manual](https://help.uaudio.com/hc/en-us/articles/33030978351892-EMT-140-Plate-Reverb-Manual);
+and Elliott Sound Products' [measurements of guitar output voltage](https://www.sound-au.com/articles/guitar-voltage.htm).
+
+### Levels
+
+A pedal with two knobs has no level knob, so the board holds the level itself: in
+every toggle position, wherever its two knobs are, a pedal plays at the loudness of
+the dry guitar (integrated LUFS, ITU-R BS.1770-4, against the test guitar at the
+level contract's −20 dBFS peaks, in the steady state). `board_trims::TRIMS` is a
+measured correction on each position's output parameter at 5 × 5 settings of its
+two knobs, interpolated between them. Before the trims the distortion's loudness
+ran from 4.3 dB under the dry guitar to 4.6 dB over it across its two knobs, the
+plate fell 4.6 dB at full mix with a short decay, and the tremolo came on 2 dB loud
+at the first touch of its knob.
+
+Regenerate the trims after changing a sweep in `COLUMNS` or the sound of one of
+the eight effects (a second run changes nothing):
+
+```bash
+cargo run -p sonido-platform --example board_trims --release
+```
+
+`tests/board_levels.rs` holds every position to ±1.5 dB. The quick tests run with
+`cargo test`; the thorough ones, and the tables this section quotes, with:
+
+```bash
+cargo test -p sonido-platform --release --test board_levels -- --ignored --nocapture
+```
+
+Measured 2026-12-30, on the host (nobody has measured the pedal's own output):
+
+| Position | Largest level error over a 9 × 9 grid of both knobs |
+|----------|----:|
+| Distortion | 0.2 dB |
+| Bitcrusher | 0.4 dB |
+| Auto-wah | 1.4 dB |
+| Chorus | 0.5 dB |
+| Phaser | 0.6 dB |
+| Tremolo | 0.5 dB |
+| Delay | 0.7 dB |
+| Delay into plate | 0.6 dB |
+| Plate reverb | 0.4 dB |
+
+The dirt and motion positions are fitted on the strummed chord, the space positions
+on the mean of the strum, a single-note line and palm mutes
+(`sonido_analysis::signals`), because one repeating chord combs against its own
+echoes. What the trims cannot hold, with both knobs at noon:
+
+| What is played | Distortion | Auto-wah | Phaser | Every other position |
+|----------------|-----------:|---------:|-------:|---------------------:|
+| Strum, single notes, palm mutes at −20 dBFS peaks | +0.0, −0.2, −2.2 dB | +0.0, +3.2, −1.2 dB | +0.0, −0.3, +3.0 dB | within 1.3 dB |
+| The same 12 dB quieter (−32 dBFS: weak pickups, soft playing) | +2.2, +2.7, +1.7 dB | +1.8, +7.5, −0.0 dB | as above | within 1.3 dB |
+| The same 12 dB hotter (−8 dBFS: hot humbuckers played hard) | −6.8, −8.5, −10.0 dB | −0.6, +2.0, −1.4 dB | as above | within 1.3 dB |
+
+- **The distortion compresses.** Its output barely moves with the input, so against
+  a dry guitar that gets 12 dB louder it falls 7 to 10 dB behind at noon (3 dB with
+  the drive fully left, 10 dB fully right), and it comes on up to 6 dB louder than a
+  guitar 12 dB quieter. With no level knob that cannot be trimmed by ear: the level
+  is right for a guitar that peaks near −20 dBFS, the level measured on a Hothouse.
+  Published figures put a hot bridge humbucker about 6 dB over a single-coil
+  (850 mV against 400 to 450 mV peak on a chord).
+- **The auto-wah is a resonant peak.** Single notes near its frequency come out 2 to
+  7.5 dB louder than dry; a strummed chord does not.
+- **The phaser lifts palm-muted low strings 3 dB.**
+
+Headroom: at the nominal level, with every knob of every one of the 27 boards fully
+right, the highest output peak is −12.9 dBFS. With a guitar at −8 dBFS the loudest
+board (auto-wah, tremolo, delay into plate, on single notes) reaches the effects'
+own soft limiters, whose knee is at −0.9 dBFS; nothing reaches the converter's clip
+at 0 dBFS, and the firmware soft-limits its output as a last guard.
+
+Hiss: the distortion's gain on noise at −80 dBFS with no guitar playing is −2.6 dB
+with the drive fully left, −0.5 dB at noon and +4.8 dB fully right (the kernel
+makes up for drive with `1/√drive`). The bitcrusher gates noise that low to silence
+at every crush setting, and with it the tail of a decaying note.
+
+### CPU and Size
+
+The heaviest board is distortion, chorus, delay and plate: 180,600 of the
+320,000 cycles in a block by `cycle_table`, 56.4%, against the 80% a rig is
+allowed. While two pedals of every column crossfade at once it is 72.9%. The image
+is 393,008 of the 491,520 bytes the bootloader copies. On the pedal, the load is in
+the defmt log once a second and in the USB `Status` reply, as for `sonido_pedal`.
+
+### Build and Flash
+
+```bash
+cd crates/sonido-daisy
+cargo objcopy --example pedalboard --release --features alloc,platform -- -O binary pedalboard.bin
+dfu-util -a 0 -s 0x90040000:leave -D pedalboard.bin
+```
+
+Hold both footswitches while powering on to reach the bootloader, or, with either
+firmware running, `sonido pedal update pedalboard.bin`. Flash `sonido_pedal.bin`
+the same way to go back; its saved state is untouched.
+
+### Not Yet Checked on Hardware
+
+Everything in this section is built, linted and measured on the host. As of
+2026-12-30 nobody has flashed `pedalboard` or heard it. What only the pedal can
+show: whether the ranges sound right, whether a toggle flip or a stomp is silent,
+the real CPU load, whether the motion knob's left stop reads under 3% (if the
+motion pedal will not switch off, `hothouse_diag` shows the knob's reading), and
+the footswitches' 30 ms debounce.
+
+---
+
 ## Creating a New Firmware Example
 
 These steps add a new binary to `crates/sonido-daisy/examples/`.
@@ -1759,8 +1967,9 @@ Pins come from the `hothouse_pins!` macro; the `ControlId` indices are the ones
 The C++ HothouseExamples enter DFU when FOOTSWITCH_1 is held for 2 seconds
 (`CheckResetToBootloader()`). `sonido_pedal.rs` keeps the bootloader off the
 footswitches during play: hold both footswitches while powering on, or send the
-USB rig link's `Bootloader` request (`sonido pedal update`). `grid_pedal.rs` takes
-the same power-on gesture (`sonido_patch::controls::power_on`). Both call
+USB rig link's `Bootloader` request (`sonido pedal update`). `pedalboard.rs` takes
+both, and `grid_pedal.rs` the power-on gesture (`sonido_patch::controls::power_on`).
+All three call
 `sonido_daisy::bootloader::enter_daisy_bootloader()`, which writes the
 bootloader's infinite-timeout word to backup SRAM and resets, so the bootloader
 stays in DFU mode until firmware is flashed. After the first flash, you do not
