@@ -1432,13 +1432,14 @@ saved sounds, no modes, no knob waiting to be caught.
 |--------|-----------|---------------|-------------|------------|----------|
 | Left, dirt (T1, K4, K1) | Distortion | Bitcrusher | Auto-wah | Drive, crush or sensitivity | Tone, downsample or wah frequency |
 | Middle, motion (T2, K5, K2) | Chorus | Phaser | Tremolo | Amount (fully left: off) | Speed |
-| Right, space (T3, K6, K3) | Delay | Delay into plate | Plate reverb | Mix | Delay time, or reverb length for the plate alone |
+| Right, space (T3, K6, K3) | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail leans to the notes |
 
 | Control | Does |
 |---------|------|
 | Left footswitch | Dirt on/off, as the switch goes down. LED 1 is lit while it is on |
 | Right footswitch | Space on/off. LED 2 is lit while it is on. Turned off, the echoes and the reverb ring out |
 | Motion's lower knob | The motion pedal has no switch: it is off below 3% of the knob's travel and on from 5% |
+| A toggle | Followed once it has rested 50 ms in a position, so a flip from up to down never plays the middle |
 | Both footswitches held at power-on | The USB bootloader (DFU), for a firmware update |
 
 It powers on with the dirt and the space on. Against `sonido_pedal` it has no rig
@@ -1457,18 +1458,25 @@ request gets `Unsupported`.
 | The measured level trims (generated) | `crates/sonido-platform/src/board_trims.rs` |
 | The generator for those trims | `crates/sonido-platform/examples/board_trims.rs` |
 | The level tests and the tables below | `crates/sonido-platform/tests/board_levels.rs` |
-| The hardware around it: audio callback, panel, LEDs, USB | `crates/sonido-daisy/examples/pedalboard.rs` |
+| The hardware around it: audio callback, panel, LEDs, USB, and the task that resets a reverb stopped in mid-tail | `crates/sonido-daisy/examples/pedalboard.rs` |
 
 The firmware reads the panel into a `board::Panel` at 100 Hz and hands every
 32-sample block to `Board::process`; the host-side tests drive the same `Board`, so
 what they measure is what the pedal plays.
 
-All eight effects are built once at power-on and stay loaded. Flipping a toggle or
+All nine effects are built once at power-on and stay loaded. Flipping a toggle or
 stomping a switch crossfades the pedal going out with the one coming in over 5 ms
-(`SmoothedParam::fast`), so the sound never drops. A dirt or motion pedal stops
-running once it is out, and starts clean when it comes back. The delay and the
-plate have their gate on the input instead: turned off, they stop hearing the
-guitar, ring out, and stop running after 1.5 s of silence.
+(`SmoothedParam::fast`), so the sound never drops. A dirt or motion pedal that has
+faded out runs on silence for another 0.1 s, so that what its filters and delay
+lines hold drains and it comes back clean, and then stops. The space pedals have
+their gate on the input instead: turned off, they stop hearing the guitar, ring
+out, and stop running after 1.5 s of silence.
+
+A toggle's two contacts read as the middle position while its lever travels
+between up and down. The board follows a toggle only once it has rested 50 ms in
+a position (`TOGGLE_SETTLE_S`), so a flip from up to down never plays the pedal in
+the middle. The two reverbs never play together, and a pedal coming in waits for
+room in the CPU rule: see [CPU and Size](#cpu-and-size).
 
 ### What Each Knob Sets
 
@@ -1484,7 +1492,13 @@ Fully left · noon · fully right. A knob may move more than one parameter.
 | Tremolo | Depth 0 · 50 · 100% | Rate 1.5 · 5 · 12 Hz | Sine |
 | Delay | Mix 0 · 35 · 70% | Time 40 · 380 · 1000 ms with feedback 10 · 35 · 55% | Tone 6 kHz |
 | Delay into plate | Delay mix 0 · 35 · 70% with plate mix 0 · 25 · 50% | As the delay | Plate decay 2 s |
-| Plate reverb | Mix 0 · 35 · 100% | Decay 0.5 · 2 · 8 s | Size 50%, damping 50% |
+| Harmonic habitat | Mix 0 · 35 · 100% | Harmonicity 0 · 70 · 100% | Decay 72%, tracking 100%, Open Fifth |
+
+The plate alone, with its length (0.5 · 2 · 8 s) on the top knob, was the space
+column's bottom position before the habitat. It is kept beside the table as
+`board::PLATE_ALONE`: to have it back there with the habitat in the middle, in
+place of the delay into the plate, put the two entries there in `COLUMNS` and
+regenerate the trims.
 
 Why these ends:
 
@@ -1507,9 +1521,17 @@ Why these ends:
   dry and wet equally, as the amount knob does from noon up.
 - **The phaser is four stages at an even mix from noon up**, as an MXR Phase 90 is;
   the right half of the amount knob adds feedback.
-- **The plate runs from 0.5 to 8 s.** Measured here, its tail takes 0.5, 1.9 and
-  7.5 s to fall 60 dB with the length knob fully left, at noon and fully right. An
-  EMT 140's reverb time is 0.5 to 5.5 s.
+- **The habitat is a plain reverb with its top knob fully left**, as long as the
+  plate in the middle position: 1.9 s to fall 60 dB, both measured the same way
+  (an EMT 140's reverb time runs from 0.5 to 5.5 s). The space column has no knob
+  for a reverb's length.
+- **The top knob brings in the habitat's tuned peaks**: six peaks on the tail, at
+  a root, its fifth and their octaves, around a pitch the effect follows from the
+  playing. Tracking is held at 100%. At the effect's own default of 60% the peaks
+  lift a held note's fundamental by 1 dB at most; at 100% by 4.3 to 4.8 dB with
+  the knob fully right. The lift grows with the square of the harmonicity, so noon
+  is 70%: 2.1 to 2.4 dB. [What it follows](#the-habitats-harmony) is measured
+  below.
 
 The tremolo's range (1.5 to 12 Hz) was chosen without a published figure to hold it
 against.
@@ -1533,11 +1555,11 @@ level contract's −20 dBFS peaks, in the steady state). `board_trims::TRIMS` is
 measured correction on each position's output parameter at 5 × 5 settings of its
 two knobs, interpolated between them. Before the trims the distortion's loudness
 ran from 4.3 dB under the dry guitar to 4.6 dB over it across its two knobs, the
-plate fell 4.6 dB at full mix with a short decay, and the tremolo came on 2 dB loud
-at the first touch of its knob.
+habitat's fully wet tail sat 3.3 to 3.9 dB under it, and the tremolo came on 2 dB
+loud at the first touch of its knob.
 
 Regenerate the trims after changing a sweep in `COLUMNS` or the sound of one of
-the eight effects (a second run changes nothing):
+the nine effects (a second run changes nothing):
 
 ```bash
 cargo run -p sonido-platform --example board_trims --release
@@ -1562,7 +1584,7 @@ Measured 2026-12-30, on the host (nobody has measured the pedal's own output):
 | Tremolo | 0.5 dB |
 | Delay | 0.7 dB |
 | Delay into plate | 0.6 dB |
-| Plate reverb | 0.4 dB |
+| Harmonic habitat | 0.4 dB |
 
 The dirt and motion positions are fitted on the strummed chord, the space positions
 on the mean of the strum, a single-note line and palm mutes
@@ -1585,25 +1607,112 @@ echoes. What the trims cannot hold, with both knobs at noon:
 - **The auto-wah is a resonant peak.** Single notes near its frequency come out 2 to
   7.5 dB louder than dry; a strummed chord does not.
 - **The phaser lifts palm-muted low strings 3 dB.**
+- **The habitat swells on a held note.** Fully wet with its harmony knob fully
+  right, one held note's tail is 3.0 to 4.6 dB louder than with the knob fully
+  left. The trims are fitted on the strum, the line and the mutes, where the knob
+  moves the tail's loudness by 0.6 dB at most.
 
-Headroom: at the nominal level, with every knob of every one of the 27 boards fully
-right, the highest output peak is −12.9 dBFS. With a guitar at −8 dBFS the loudest
-board (auto-wah, tremolo, delay into plate, on single notes) reaches the effects'
-own soft limiters, whose knee is at −0.9 dBFS; nothing reaches the converter's clip
-at 0 dBFS, and the firmware soft-limits its output as a last guard.
+Headroom: `Board::process` ends in a soft limiter, untouched below −0.9 dBFS and
+rounded off above it, so nothing reaches the converter's clip at 0 dBFS. At the
+nominal level, with every knob of every one of the 27 boards fully right, the
+highest output peak is −12.0 dBFS (distortion, tremolo and habitat, on single
+notes). With a guitar at −8 dBFS and every knob at noon it is −1.0 dBFS (auto-wah,
+tremolo, delay into plate), still under the limiter. With every knob fully right
+the loudest board (auto-wah, phaser and habitat, on single notes) reaches into the
+limiter and comes out at −0.8 dBFS.
 
 Hiss: the distortion's gain on noise at −80 dBFS with no guitar playing is −2.6 dB
 with the drive fully left, −0.5 dB at noon and +4.8 dB fully right (the kernel
 makes up for drive with `1/√drive`). The bitcrusher gates noise that low to silence
 at every crush setting, and with it the tail of a decaying note.
 
+### The Habitat's Harmony
+
+What the harmony knob does to the tail, fully wet, against the knob fully left
+(`report`, through the board):
+
+| What is played | Noon | Fully right |
+|----------------|-----:|------------:|
+| One held note at 110 Hz: its fundamental / the tail's loudness | +2.1 / +2.1 dB | +4.3 / +4.2 dB |
+| One held note at 220 Hz | +2.3 / +1.5 dB | +4.6 / +3.0 dB |
+| One held note at 440 Hz | +2.4 / +2.4 dB | +4.8 / +4.6 dB |
+| A single-note line, E4 to E5: the tail's loudness | +0.3 dB | +0.6 dB |
+| A strummed open E chord | −0.3 dB | −0.4 dB |
+| Palm mutes on E2 and B2 | −0.1 dB | −0.1 dB |
+
+The pitch the peaks are tuned around is the rate of the waveform's upward zero
+crossings, smoothed over about a second (the kernel's default memory, 65%). Where
+it lands (`cargo test -p sonido-effects --release --lib
+where_the_harmonic_center_lands -- --ignored --nocapture`):
+
+| What is played | Where the center is after 1, 2 and 3 s | Over seconds 4 to 6 |
+|----------------|----------------------------------------|---------------------|
+| One held note at 82 Hz | 132, 97, 86 Hz | 82 to 83 Hz |
+| 110 Hz | 148, 121, 113 Hz | 110 to 111 Hz |
+| 165 Hz | 262, 251, 237 Hz | 232 to 254 Hz |
+| 220 Hz (where the center rests) | 220, 220, 220 Hz | 220 Hz |
+| 330 Hz | 295, 320, 327 Hz | 329 to 330 Hz |
+| 440 Hz | 371, 420, 434 Hz | 438 to 440 Hz |
+| 659 Hz | 525, 620, 649 Hz | 657 to 660 Hz |
+| A strummed open E chord (strings at 82 to 330 Hz) | 329, 367, 377 Hz | 372 to 408 Hz |
+| A single-note line, 330 to 659 Hz, a note every 0.23 s | 453, 596, 607 Hz | 608 to 649 Hz |
+| Palm mutes on 82 and 123 Hz | 212, 206, 203 Hz | 201 to 204 Hz |
+
+So the knob does the most for one held note: after two to three seconds the peaks
+sit on the note's own harmonics and its tail swells. Six of the seven held notes
+were found; E3 at 165 Hz was not. A chord lands on a pitch that is none of its
+notes, a moving line on a pitch near the top of its range, and there the peaks
+color the tail beside what is played and its loudness moves by half a decibel.
+Hard clipping ahead of the habitat, which is what the distortion does, changes
+none of these figures: it keeps the zero crossings.
+
 ### CPU and Size
 
-The heaviest board is distortion, chorus, delay and plate: 180,600 of the
-320,000 cycles in a block by `cycle_table`, 56.4%, against the 80% a rig is
-allowed. While two pedals of every column crossfade at once it is 72.9%. The image
-is 393,008 of the 491,520 bytes the bootloader copies. On the pedal, the load is in
-the defmt log once a second and in the USB `Status` reply, as for `sonido_pedal`.
+By `cycle_table`: each effect's measured worst block plus 400 cycles a node,
+against the 320,000 cycles in a block, of which a rig is allowed 80%.
+
+| What runs | Cycles | Share of a block |
+|-----------|-------:|-----------------:|
+| Distortion, chorus and habitat: the heaviest three pedals | 187,200 | 58.5% |
+| The same, with the delay's echoes ringing out beside them | 221,600 | 69.2% |
+| Distortion, chorus, delay and plate | 180,600 | 56.4% |
+| Distortion, chorus, delay, plate and habitat, which the board never runs | 295,000 | 92.2% |
+
+The board keeps its own sum inside the 80% (`Board::load_cycles`) in two ways.
+
+- **The two reverbs take turns.** When one is picked while the other still rings,
+  the other's tail fades out instead of ringing out, and the one picked comes in
+  once it has stopped. This is so with any dirt and motion pedals, also where both
+  reverbs would have fitted.
+- **A pedal coming in waits for room.** Several flips at the same moment each
+  leave a pedal fading out beside the one coming in; a pedal that does not fit
+  yet comes in when one has stopped, under 0.2 s later (a pedal going out fades
+  for about 70 ms and drains for 100).
+
+What a flip of the space toggle does, with the distortion and the chorus on
+(`report`):
+
+| Flip | Load | What happens |
+|------|------|--------------|
+| Delay into plate to habitat | 56.4%, then 69.2% | The board follows the toggle after 50 ms. The plate's tail fades out over the next 70 ms, the habitat comes in 120 ms after the flip, and the delay's echoes ring on into it |
+| Habitat to delay into plate | 58.5%, 69.2%, then 56.4% | The delay comes in after 50 ms, the habitat's tail fades out, and the plate comes in 120 ms after the flip |
+| Delay to habitat | 33.5%, then 69.2% | Nothing is cut: the echoes ring out beside the habitat |
+| Habitat to delay | 58.5%, then 69.2% | Nothing is cut: the habitat rings out beside the delay |
+
+In 20,000 control ticks of random flips and stomps, a change every 30 ms on
+average, the sum peaked at 79.4% (`report`); `the_load_never_passes_the_cpu_rule`
+holds it under 80% in `cargo test`, with resets coming back late.
+
+A reverb stopped in mid-tail still holds that tail. Resetting it zeroes its delay
+lines, about 100 KB in SDRAM, which is too slow for the audio callback. So the
+board hands the effect out (`Board::take_dirty`), the firmware's `cleaner_task`
+resets it in thread mode, where the audio callback simply interrupts it, and the
+board takes it back (`Board::give_clean`). Meanwhile it plays without that reverb,
+and a reverb that is not back yet does not come in.
+
+The image is 396,320 of the 491,520 bytes the bootloader copies. On the pedal, the
+load is in the defmt log once a second and in the USB `Status` reply, as for
+`sonido_pedal`.
 
 ### Build and Flash
 
@@ -1621,10 +1730,22 @@ the same way to go back; its saved state is untouched.
 
 Everything in this section is built, linted and measured on the host. As of
 2026-12-30 nobody has flashed `pedalboard` or heard it. What only the pedal can
-show: whether the ranges sound right, whether a toggle flip or a stomp is silent,
-the real CPU load, whether the motion knob's left stop reads under 3% (if the
-motion pedal will not switch off, `hothouse_diag` shows the knob's reading), and
-the footswitches' 30 ms debounce.
+show:
+
+- Whether the ranges sound right, and whether a toggle flip or a stomp is silent.
+- The real CPU load. The habitat's figure in the cost table was measured on a
+  steady 220 Hz sine, which is where its pitch center rests, so its six filters
+  were never retuned. With a guitar the center moves, and every half hertz of
+  movement designs the six filters again: about once a block at the most, by the
+  center's smoothing. That cost is not in the table.
+- How long a reverb's reset takes in thread mode, and so how soon after being cut
+  a reverb can come back. Flipping between the two reverbs and straight back is
+  the case to try.
+- Whether a toggle's lever crosses the middle in under 50 ms. If a flip from up to
+  down sounds the middle pedal, raise `TOGGLE_SETTLE_S`.
+- Whether the motion knob's left stop reads under 3% (if the motion pedal will not
+  switch off, `hothouse_diag` shows the knob's reading).
+- The footswitches' 30 ms debounce.
 
 ---
 

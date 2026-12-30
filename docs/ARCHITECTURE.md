@@ -722,11 +722,12 @@ three fit the pedal's CPU rule.
 A second firmware, `pedalboard.rs`, makes the panel three pedals in a row with
 nothing out of sight: each column's toggle picks one of three effects (dirt:
 distortion, bitcrusher, auto-wah; motion: chorus, phaser, tremolo; space: delay,
-delay into plate, plate), the two knobs over it are how much and its character, and
-the footswitches turn the dirt and the space on and off. `sonido_platform::board`
-holds the panel's meaning and plays it, with every position held at the dry
-guitar's loudness by measured trims; the firmware and the host-side level tests
-drive the same `Board`.
+delay into plate, harmonic habitat), the two knobs over it are how much and its
+character, and the footswitches turn the dirt and the space on and off.
+`sonido_platform::board` holds the panel's meaning and plays it, with every
+position held at the dry guitar's loudness by measured trims and the sum of what
+is running held inside the CPU rule through every flip; the firmware and the
+host-side tests drive the same `Board`.
 
 See `docs/EMBEDDED.md` for detailed pin mappings and design patterns.
 
