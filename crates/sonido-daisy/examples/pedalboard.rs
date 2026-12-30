@@ -8,7 +8,7 @@
 //! |--------|-----------|---------------|-------------|------------|----------|
 //! | Left, dirt (T1, K4, K1) | Distortion | Bitcrusher | Auto-wah | Drive, crush or sensitivity | Tone, downsample or wah frequency |
 //! | Middle, motion (T2, K5, K2) | Chorus | Phaser | Tremolo | Amount (fully left: off) | Speed |
-//! | Right, space (T3, K6, K3) | Delay | Delay into plate | Plate reverb | Mix | Delay time, or reverb length for the plate alone |
+//! | Right, space (T3, K6, K3) | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail leans to the notes |
 //!
 //! | Control | Does |
 //! |---------|------|
@@ -17,10 +17,12 @@
 //! | Both footswitches held at power-on | The USB bootloader (DFU), for a firmware update |
 //!
 //! The pedal powers on with both on. `sonido_platform::board` holds what
-//! every knob sets and plays it, and keeps every position at the loudness of
-//! the dry guitar wherever its knobs are (`tests/board_levels.rs` measures
-//! it), so this file is the hardware around it: the audio callback, the
-//! panel, the LEDs and USB.
+//! every knob sets and plays it, keeps every position at the loudness of the
+//! dry guitar wherever its knobs are (`tests/board_levels.rs` measures it),
+//! and keeps what is running inside the CPU rule through every flip. This
+//! file is the hardware around it: the audio callback, the panel, the LEDs,
+//! USB, and the task that resets a reverb stopped in mid-tail, which is too
+//! slow a job for the audio callback.
 //!
 //! # Against `sonido_pedal`
 //!
@@ -61,13 +63,14 @@ use embassy_stm32 as hal;
 use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
 use embassy_stm32::{bind_interrupts, peripherals, usb};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::{Channel, TrySendError};
 use embassy_time::Timer;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embedded_alloc::LlffHeap as Heap;
 use panic_probe as _;
 use static_cell::StaticCell;
 
-use sonido_core::math::soft_limit;
 use sonido_daisy::audio::{Interface, Running};
 use sonido_daisy::bootloader::enter_daisy_bootloader;
 use sonido_daisy::controls::HothouseBuffer;
@@ -79,7 +82,7 @@ use sonido_daisy::{
 };
 use sonido_patch::link::{self, ErrorCode, FrameDecoder, Info, Reply, Request, Status};
 use sonido_patch::pedal::RigRef;
-use sonido_platform::board::{Board, COLUMNS, DIRT, EFFECTS, MOTION, Panel, SPACE};
+use sonido_platform::board::{Board, BoardEffect, COLUMNS, DIRT, EFFECTS, MOTION, Panel, SPACE};
 use sonido_registry::{EffectRegistry, effect_uid};
 
 bind_interrupts!(struct Irqs {
@@ -101,7 +104,7 @@ static DIRT_ON: AtomicBool = AtomicBool::new(true);
 static SPACE_ON: AtomicBool = AtomicBool::new(true);
 /// The motion pedal is on (its lower knob is up); for the load report.
 static MOTION_ON: AtomicBool = AtomicBool::new(false);
-/// The three toggle positions, for the load report.
+/// The toggle position each column plays, for the load report.
 static TOGGLES: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
 /// Set by a USB bootloader request: restart into DFU once the reply is out.
 static TO_BOOTLOADER: AtomicBool = AtomicBool::new(false);
@@ -125,6 +128,13 @@ static OUT_PEAK: AtomicU32 = AtomicU32::new(0);
 /// them once audio runs; every other task reads the atomics above.
 static mut BOARD: Option<Board> = None;
 static mut CB: Option<Cb> = None;
+
+/// Effects the board stopped in mid-tail, on their way to [`cleaner_task`]
+/// to be reset, and on their way back. Room for every effect, so a hand-over
+/// never finds one full.
+type Handover = Channel<CriticalSectionRawMutex, (usize, BoardEffect), { EFFECTS.len() }>;
+static TO_CLEAN: Handover = Channel::new();
+static CLEANED: Handover = Channel::new();
 
 /// The audio task's executor: a spare interrupt (UART4 is unused on the
 /// Hothouse) at a priority above thread mode, where every other task runs.
@@ -191,7 +201,7 @@ async fn main(spawner: embassy_executor::Spawner) {
         enter_daisy_bootloader();
     }
 
-    // All eight effects are built once, before the codec starts.
+    // Every effect is built once, before the codec starts.
     let registry = EffectRegistry::new();
     let mut board = defmt::unwrap!(Board::new(SAMPLE_RATE, |id| registry.create(id, SAMPLE_RATE)));
     board.set_panel(&read_panel());
@@ -244,6 +254,7 @@ async fn main(spawner: embassy_executor::Spawner) {
     let interface = defmt::unwrap!(interface.start_interface().await);
 
     spawner.spawn(load_report_task()).unwrap();
+    spawner.spawn(cleaner_task()).unwrap();
 
     interrupt::UART4.set_priority(Priority::P6);
     let audio = AUDIO_EXECUTOR.start(interrupt::UART4);
@@ -297,10 +308,8 @@ fn audio_block(input: &[u32], output: &mut [u32]) {
     board.process(&mut cb.left, &mut cb.right);
     let mut out_peak = 0.0f32;
     for i in 0..BLOCK_SIZE {
-        // The effects limit their own outputs; this catches a hot guitar
-        // passing a pedal that is off, short of the converter's hard clip.
+        // The board limits its own output short of the converter's clip.
         let (l, r) = sanitize_stereo(cb.left[i], cb.right[i]);
-        let (l, r) = (soft_limit(l, 1.0), soft_limit(r, 1.0));
         out_peak = out_peak.max(l.abs()).max(r.abs());
         output[i * 2] = f32_to_u24(l);
         output[i * 2 + 1] = f32_to_u24(r);
@@ -329,16 +338,42 @@ fn control_tick(cb: &mut Cb, board: &mut Board) {
         }
     }
 
-    let panel = read_panel();
-    board.set_panel(&panel);
+    // Reverbs reset by the cleaner come back before the panel is followed,
+    // so one that is wanted plays at this tick.
+    while let Ok((index, effect)) = CLEANED.try_receive() {
+        board.give_clean(index, effect);
+    }
+    board.set_panel(&read_panel());
+    while let Some((index, effect)) = board.take_dirty() {
+        // The channel holds every effect, so it is never full. If it ever
+        // were, the effect goes back as it is: a stale tail, not a pedal
+        // lost.
+        if let Err(TrySendError::Full((index, effect))) = TO_CLEAN.try_send((index, effect)) {
+            board.give_clean(index, effect);
+        }
+    }
     MOTION_ON.store(board.is_on(MOTION), Ordering::Relaxed);
-    for (toggle, position) in TOGGLES.iter().zip(panel.toggles) {
-        toggle.store(position.min(2), Ordering::Relaxed);
+    for (column, toggle) in TOGGLES.iter().enumerate() {
+        toggle.store(board.position(column) as u8, Ordering::Relaxed);
     }
 
     // Each LED shows the pedal over its footswitch.
     CONTROLS.write_led(0, if board.is_on(DIRT) { 1.0 } else { 0.0 });
     CONTROLS.write_led(1, if board.is_on(SPACE) { 1.0 } else { 0.0 });
+}
+
+// ── Cleaner ─────────────────────────────────────────────────────────────────
+
+/// Resets effects the board stopped in mid-tail. A reset zeroes a reverb's
+/// delay lines, about 100 KB in SDRAM: milliseconds of work, which here, in
+/// thread mode, the audio callback simply interrupts.
+#[embassy_executor::task]
+async fn cleaner_task() {
+    loop {
+        let (index, mut effect) = TO_CLEAN.receive().await;
+        effect.reset();
+        CLEANED.send((index, effect)).await;
+    }
 }
 
 // ── USB link ────────────────────────────────────────────────────────────────
