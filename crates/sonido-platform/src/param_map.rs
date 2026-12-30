@@ -17,8 +17,8 @@
 
 use sonido_core::{ParamDescriptor, ParamFlags, ParamScale};
 
-/// Scale-aware interpolation between two values.
-fn interpolate_scaled(lo: f32, hi: f32, t: f32, scale: ParamScale) -> f32 {
+/// Scale-aware interpolation between two values (`lo` may be above `hi`).
+pub(crate) fn interpolate_scaled(lo: f32, hi: f32, t: f32, scale: ParamScale) -> f32 {
     match scale {
         ParamScale::Linear => lo + t * (hi - lo),
         ParamScale::Logarithmic => {
