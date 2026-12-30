@@ -216,8 +216,8 @@ pub const VIBRATO: Level = Level {
     mix_correlation: Some(-0.365),
 };
 
-/// `wah`: +12.2 dB, at defaults.
+/// `wah`: +12.9 dB, at defaults.
 pub const WAH: Level = Level {
-    trim: 4.0747,
+    trim: 4.4020,
     mix_correlation: None,
 };

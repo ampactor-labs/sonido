@@ -595,7 +595,7 @@ sonido process in.wav --effect phaser \
 
 Auto-wah and manual wah with envelope follower. Also available as `autowah`.
 
-**Architecture** (`crates/sonido-effects/src/kernels/wah.rs`): State Variable Filter in bandpass mode with an envelope follower for auto-wah. In auto mode, the envelope follower tracks input amplitude (5 ms attack, 50 ms release) and sweeps the SVF cutoff upward from the base frequency across a 200 to 2000 Hz range proportionally to the sensitivity setting. In manual mode, the frequency parameter directly sets the SVF cutoff.
+**Architecture** (`crates/sonido-effects/src/kernels/wah.rs`): State Variable Filter in bandpass mode with an envelope follower for auto-wah. In auto mode, the envelope follower tracks input amplitude (5 ms attack, 50 ms release) and sweeps the SVF cutoff upward from the base frequency to 2 kHz: `sweep = min(envelope × 40 × sensitivity², 1)`, `cutoff = base + (2000 − base) × sweep`. The gain on the envelope is scaled for a guitar, whose picks peak near −20 dBFS: at 50% sensitivity a pick at that level just reaches the top, at 100% one 12 dB quieter does, at 25% one 12 dB hotter, and at 0% the filter stays at the base frequency. (Before 2026-12-30 the sweep was `envelope × 1800 Hz × sensitivity`, which moved the filter about 90 Hz for a guitar at the default 50%.) In manual mode, the frequency parameter directly sets the SVF cutoff.
 
 ```
 Input → EnvelopeFollower (auto-wah) → Target Frequency → SVF Bandpass → Normalize → Mix (80/20 wet/dry) → Soft Limit → Output Level
@@ -609,7 +609,7 @@ Input → EnvelopeFollower (auto-wah) → Target Frequency → SVF Bandpass → 
 |-------|-----------|-------|---------|------|-------------|
 | 0 | `frequency` | 200–2000 | 800.0 | Hz | Base/center frequency (logarithmic scale) |
 | 1 | `resonance` | 1–10 | 5.0 | — | SVF bandpass Q factor |
-| 2 | `sensitivity` | 0–100 | 50.0 | % | Envelope sensitivity (auto mode sweep range) |
+| 2 | `sensitivity` | 0–100 | 50.0 | % | How easily the playing opens the filter (auto mode): at 50% a −20 dBFS pick reaches the top of the sweep |
 | 3 | `mode` | 0–1 | 0 | — | Wah mode (0=Auto, 1=Manual; stepped) |
 | 4 | `output` | -6–6 | 0.0 | dB | Output level |
 
@@ -626,9 +626,9 @@ A unity-peak bandpass passes only a narrow band, so this signal is quieter than 
 
 ### Tips
 
-- **Classic auto-wah**: frequency=600, resonance=6, sensitivity=70
-- **Subtle envelope**: sensitivity=30-50 for gentle sweep
-- **Aggressive**: sensitivity=80-100 for full range sweep
+- **Classic auto-wah**: frequency=450, resonance=6, sensitivity=50
+- **Set the sensitivity to the pickups**: 25-35 for hot humbuckers, 50 for a guitar at the nominal level, 70-100 for weak single-coils or soft playing
+- **Too high** and the filter sits open at the top between picks; **too low** and it barely leaves the base frequency
 - **High Q** (8-10): Classic narrow wah tone
 - **Low Q** (2-4): Wider, smoother sweep
 

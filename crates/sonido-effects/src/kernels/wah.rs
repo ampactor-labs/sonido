@@ -14,7 +14,13 @@
 //! ```
 //!
 //! In **Auto** mode the envelope follower tracks input amplitude and sweeps the
-//! SVF cutoff upward from the base frequency by `env_level × (max_freq - min_freq) × sensitivity`.
+//! SVF cutoff upward from the base frequency toward 2 kHz. Sensitivity sets
+//! how hard a pick has to be to open the filter all the way, scaled for a
+//! guitar: at 50 % a pick at the nominal level
+//! ([`NOMINAL_PEAK_DBFS`](sonido_core::level::NOMINAL_PEAK_DBFS), −20 dBFS)
+//! just reaches the top, at 100 % one 12 dB quieter does (weak single-coils,
+//! soft playing), at 25 % one 12 dB hotter (hot humbuckers), and at 0 % the
+//! filter stays at the base frequency.
 //! In **Manual** mode the SVF cutoff is fixed to the base frequency parameter.
 //!
 //! # Deployment
@@ -50,6 +56,12 @@ const MIN_FREQ: f32 = 200.0;
 
 /// Maximum frequency of the auto-wah sweep (Hz).
 const MAX_FREQ: f32 = 2000.0;
+
+/// Envelope gain at 100 % sensitivity: an envelope of `1 / 40` (−32 dBFS, a
+/// pick 12 dB under the nominal guitar level) opens the filter all the way.
+/// The gain goes with the square of the sensitivity, so 50 % gives 10: the
+/// nominal −20 dBFS pick just reaches the top.
+const FULL_SENSITIVITY_GAIN: f32 = 40.0;
 
 /// Envelope follower attack time for auto-wah (ms).
 const ENV_ATTACK_MS: f32 = 5.0;
@@ -128,8 +140,10 @@ pub struct WahParams {
 
     /// Envelope sensitivity in percent.
     ///
-    /// Controls how much the envelope sweeps the filter frequency in auto mode.
-    /// Internally converted to 0.0–1.0 fraction.
+    /// How easily the playing opens the filter in auto mode: 0 % never, 50 %
+    /// fully with a pick at the nominal guitar level (−20 dBFS), 100 % fully
+    /// with one 12 dB quieter. Set it to the pickups: lower for hot
+    /// humbuckers, higher for weak single-coils.
     ///
     /// Range: 0.0–100.0 %.
     pub sensitivity_pct: f32,
@@ -267,12 +281,16 @@ kernel_params! {
 ///
 /// The wah uses a State Variable Filter in bandpass mode. In auto-wah mode
 /// the envelope follower measures the signal's amplitude and sweeps the
-/// filter's cutoff upward from the base frequency:
+/// filter's cutoff upward from the base frequency to the top of its range:
 ///
 /// ```text
-/// target_freq = clamp(base_freq + env_level × freq_range × sensitivity, min_freq, max_freq)
-/// freq_range  = max_freq − min_freq = 1800 Hz
+/// sweep       = min(env_level × 40 × sensitivity², 1)
+/// target_freq = base_freq + (max_freq − base_freq) × sweep      (max_freq = 2 kHz)
 /// ```
+///
+/// The envelope of a guitar is small (a pick peaks near −20 dBFS, 0.1), so
+/// the gain on it is what makes the filter move at instrument level; see
+/// `FULL_SENSITIVITY_GAIN`.
 ///
 /// The bandpass output is normalized by `1 / resonance` to compensate for the
 /// SVF bandpass peak gain of Q at the center frequency, then blended 80/20 wet/dry
@@ -320,15 +338,17 @@ impl WahKernel {
 
     /// Compute the target filter frequency from the current params and envelope level.
     ///
-    /// In Auto mode, sweeps from `base_freq` upward proportionally to `env_level`
-    /// and `sensitivity`. In Manual mode, returns `base_freq` directly.
+    /// In Auto mode, sweeps from `base_freq` up to [`MAX_FREQ`] as the
+    /// envelope, scaled by the sensitivity's gain, goes from 0 to 1. In
+    /// Manual mode, returns `base_freq` directly.
     #[inline]
     fn target_freq(base_freq: f32, env_level: f32, sensitivity: f32, mode: WahMode) -> f32 {
         match mode {
             WahMode::Auto => {
-                let freq_range = (MAX_FREQ - MIN_FREQ) * sensitivity;
-                let freq_offset = env_level * freq_range;
-                (base_freq + freq_offset).clamp(MIN_FREQ, MAX_FREQ)
+                let gain = FULL_SENSITIVITY_GAIN * sensitivity * sensitivity;
+                let sweep = (env_level * gain).min(1.0);
+                let base = base_freq.clamp(MIN_FREQ, MAX_FREQ);
+                base + (MAX_FREQ - base) * sweep
             }
             WahMode::Manual => base_freq,
         }
@@ -414,6 +434,28 @@ mod tests {
         let (l, r) = kernel.process_stereo(0.0, 0.0, &params);
         assert!(l.abs() < 1e-6, "Expected silence on left, got {l}");
         assert!(r.abs() < 1e-6, "Expected silence on right, got {r}");
+    }
+
+    /// The sensitivity is scaled for a guitar: a pick at the nominal level
+    /// (−20 dBFS, an envelope of 0.1) reaches the top of the sweep at 50 %,
+    /// one 12 dB quieter at 100 %, and 0 % never moves the filter.
+    #[test]
+    fn sensitivity_is_scaled_for_a_guitar() {
+        let freq = |env: f32, sens: f32| WahKernel::target_freq(400.0, env, sens, WahMode::Auto);
+        assert!(
+            (freq(0.1, 0.5) - MAX_FREQ).abs() < 1.0,
+            "nominal pick at 50 %"
+        );
+        assert!(
+            (freq(0.025, 1.0) - MAX_FREQ).abs() < 1.0,
+            "weak pick at 100 %"
+        );
+        assert!((freq(0.4, 0.25) - MAX_FREQ).abs() < 1.0, "hot pick at 25 %");
+        assert_eq!(freq(1.0, 0.0), 400.0, "0 % never opens");
+        // Half the envelope, half the way up.
+        assert!((freq(0.05, 0.5) - 1200.0).abs() < 1.0);
+        // A louder pick than the sweep needs holds the filter at the top.
+        assert_eq!(freq(1.0, 1.0), MAX_FREQ);
     }
 
     #[test]
