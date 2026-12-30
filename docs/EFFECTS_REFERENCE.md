@@ -1258,7 +1258,7 @@ Models the classic EMT 140 plate reverb: highly diffuse, colorless tail with smo
 | 3 | Bandwidth | 0–100 | 80.0 | % | Linear | Slow |
 | 4 | Diffusion | 0–100 | 70.0 | % | Linear | Standard |
 | 5 | Size | 0–100 | 50.0 | % | Linear | Slow |
-| 6 | Mix | 0–100 | 50.0 | % | Linear | Standard |
+| 6 | Mix | 0–100 | 35.0 | % | Linear | Standard |
 | 7 | Output | −6–+6 | 0.0 | dB | Linear | Fast |
 
 **CLI:**

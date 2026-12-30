@@ -313,9 +313,9 @@ time_stretch and tuner have none.) The shipping pedal firmware does not use
 `sonido_patch::PatchPlayer`, with its effects built by `EffectRegistry::create` (the
 same `Adapter<K, SmoothedPolicy>` the plugins use) through
 `crates/sonido-daisy/src/patch_loader.rs`. A rig's knobs are its six macros; in the
-jam, knobs map through `sonido_platform::knob_mapping::knob_to_param()` (built on
-`adc_to_param_biased()` in `sonido-platform/src/param_map.rs`), where a knob at noon
-selects the descriptor default. See ADR-030 and `docs/EMBEDDED.md` for details.
+jam, knobs map through `sonido_platform::knob_mapping::knob_to_param()`, where a
+knob at home (noon, or an end of the travel for a default at an end of the knob's
+sweep) selects the descriptor default. See ADR-030 and `docs/EMBEDDED.md` for details.
 `from_knobs()` remains in use by the `single_delay` / `single_reverb` firmware examples.
 
 ### Preset morphing
