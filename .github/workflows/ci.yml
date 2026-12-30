@@ -145,6 +145,23 @@ jobs:
           name: sonido_pedal
           path: crates/sonido-daisy/sonido_pedal.bin
 
+      # The three-pedal firmware, under the same limit.
+      - name: Build pedalboard.bin
+        run: |
+          cargo build --release --example pedalboard --features alloc,platform
+          objcopy=$(find "$(rustc --print sysroot)" -name llvm-objcopy -type f | head -1)
+          "$objcopy" -O binary -R .sram1_bss -R .sdram_bss \
+            target/thumbv7em-none-eabihf/release/examples/pedalboard pedalboard.bin
+          size=$(stat -c %s pedalboard.bin)
+          limit=491520
+          echo "pedalboard.bin: $size of $limit bytes ($((limit - size)) free)"
+          test "$size" -le "$limit"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pedalboard
+          path: crates/sonido-daisy/pedalboard.bin
+
   # The release builds the editor with the release profile; the test jobs
   # build debug only. v0.2.0's Windows release build failed: rustc 1.99.1
   # (LLVM 23.1.1) ran out of memory compiling sonido-gui for
