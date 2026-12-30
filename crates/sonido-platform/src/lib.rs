@@ -67,7 +67,7 @@ pub use sonido_core::{ParamDescriptor, ParamUnit, ParameterInfo};
 
 // Re-export main types at crate root
 pub use control_mapper::ControlMapper;
-pub use knob_mapping::{NULL_KNOB, knob_map, knob_to_param};
+pub use knob_mapping::{NULL_KNOB, knob_home, knob_map, knob_to_param};
 pub use param_map::{adc_to_param, adc_to_param_biased};
 
 /// Namespace identifiers for control sources.

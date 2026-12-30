@@ -60,14 +60,14 @@ adapter, the form the pedal plays), measured on the host.
 | chorus | 23,704 | 4 modulated `InterpolatedDelay` lines |
 | phaser | 752 | Allpass stages and LFOs held inline |
 | delay | 776,432 | 2 s stereo delay lines plus diffusion allpasses |
-| reverb | 118,276 | 8 FDN delay lines, modulated allpasses, early-reflection tap delay, stereo predelay |
+| plate_reverb | 106,188 | Input diffusion allpasses, a two-half modulated tank, predelay |
 
 The heaviest of the other effects a rig can hold: looper 23,040,312 (60 s
-stereo), time_stretch 1,049,032, texture 524,912, glitch 524,608, spring_reverb
-114,780, plate_reverb 106,188, harmonic_habitat 100,208.
+stereo), time_stretch 1,049,032, texture 524,912, glitch 524,608, reverb 118,276
+(the hall), spring_reverb 114,780, harmonic_habitat 100,208.
 
 The jam runs up to 3 effects at once; its heaviest combination is
-delay + reverb + chorus = 918,412 bytes (~0.9 MB). That exceeds the AXI SRAM
+delay + plate_reverb + chorus = 906,324 bytes (~0.9 MB). That exceeds the AXI SRAM
 (which holds the code anyway), so the pedal puts its heap on the 64 MB SDRAM,
 where any combination fits with room to spare; a rig is refused only if its
 effects' `EFFECT_SDRAM` sum passes `SDRAM_BUDGET_BYTES` (64 MB). See
@@ -195,34 +195,51 @@ The ADC→parameter conversions are in `sonido-platform`, not in this crate:
 `crates/sonido-platform/src/param_map.rs` (`adc_to_param`, `adc_to_param_biased`)
 and `knob_mapping.rs` (`knob_map`, `knob_to_param`).
 
-### Biased Knob Mapping (Noon = Default)
+### Knob Sweeps (Home = Default)
 
-The Hothouse 6-knob pedal uses a "noon = sweet spot" convention: knobs at 12 o'clock
-should produce a musically useful tone. The sweet spot is the parameter's
-**descriptor default**: every effect's defaults are its voiced sweet spot, level-matched
-by the level contract (`sonido_core::level`), so a pedal with every knob at noon and a
-freshly opened plugin start with identical settings. There is no separate noon table.
-The pedal gets this by biasing the ADC-to-parameter mapping curve; it does not narrow
+The Hothouse 6-knob pedal voices every knob for a guitar: the whole travel does
+something, and each knob has a **home** position that selects the parameter's
+**descriptor default**. Every effect's defaults are its voiced sweet spot,
+level-matched by the level contract (`sonido_core::level`), so a pedal with every
+knob at home and a freshly opened plugin start with identical settings. There is no
+separate noon table. The pedal shapes the knob-to-parameter curve; it does not narrow
 the descriptor ranges (see ADR-030).
 
-`sonido_platform::adc_to_param_biased(desc, noon, normalized)` splits the knob travel at the center:
-- `[0.0, 0.5]` maps `desc.min` → `noon`
-- `[0.5, 1.0]` maps `noon` → `desc.max`
+`sonido_platform::knob_to_param(effect_id, param_idx, desc, normalized)`
+(`crates/sonido-platform/src/knob_mapping.rs`) is what the firmware calls:
 
-Both halves use the descriptor's `ParamScale` (Linear, Logarithmic, Power).
-STEPPED parameters use the same split, rounded to whole steps, so noon selects the
-default option: the options below it share the left half of the travel, and the
-options above it share the right half (if the default is the first option, the whole
-left half selects it). Noon selects the default even at an end of the range: a
-parameter voiced at its maximum (a distortion's 100% mix) sweeps its whole range in
-the left half and stays at the maximum across the right half.
+- **Noon is home** for a parameter whose default is inside the knob's sweep.
+  `[0.0, 0.5]` runs from the left end to the default and `[0.5, 1.0]` from the
+  default to the right end, each along the descriptor's `ParamScale` (Linear,
+  Logarithmic, Power).
+- **A default at an end of the sweep uses the whole travel.** A mix voiced fully wet
+  (distortion, bitcrusher), an extra voiced off (dynamics, jitter, chorus feedback)
+  or a depth voiced full (ring modulator) sweeps its range from fully left to fully
+  right, and its home is that end. Holding such a knob to "noon is the default" left
+  half of its travel doing nothing.
+- **STEPPED** parameters round to whole steps. A selector whose default is its first
+  option (waveshape, filter type, ring-mod waveform, chorus voices, ping-pong) gets
+  one equal zone per option, left to right.
+- **Voiced ends.** `knob_ends()` gives a knob its own fully-left and fully-right
+  values where the descriptor's whole range is not what a guitar wants under the
+  hand. The ends may run backwards, so that turning a knob up always means more of
+  the effect:
 
-Firmware calls the wrapper `sonido_platform::knob_to_param`, which uses the descriptor
-default as noon and applies per-effect knob floors that tighten the descriptor's
-minimum for hardware travel only (`knob_min_override`): delay time starts at 30 ms
-(below that, echoes sound like comb filtering), filter cutoff at 150 Hz (below that, a
-resonant low-pass on guitar is silent) and bitcrusher bit depth at 5 (below that, a
-guitar at instrument level never crosses the first quantization step):
+| Knob | Descriptor range | Knob sweep (left · home · right) | Why |
+|------|------------------|----------------------------------|-----|
+| Distortion drive | 0 to 40 dB | 10 · 26 · 40 dB | Below 10 dB a guitar never reaches the clipper |
+| Bitcrusher bit depth | 2 to 16 bits | 12 · 8 · 5 bits | Turned round: up crushes more. Above 12 bits nothing is heard; below 5 a guitar is silent |
+| Bitcrusher downsample | 1 to 64 | 1 · 4 · 32 | Past 32 (a 1.5 kHz sample rate) only noise is left |
+| Filter cutoff | 20 Hz to 20 kHz | 150 Hz · 2.2 kHz · 8 kHz | Below 150 Hz a resonant low-pass on guitar is silent; above 8 kHz a guitar has nothing left to filter |
+| Filter resonance | Q 0.1 to 20 | 0.7 · 3 · 12 | From flat to a whistle |
+| Chorus rate | 0.1 to 10 Hz | 0.1 · 0.8 · 7 Hz | Up to a rotary speaker's fast speed |
+| Delay time | 1 ms to 2 s | 30 ms · 380 ms · 2 s | Below 30 ms echoes are a comb filter |
+| Delay tone (feedback LP) | 200 Hz to 20 kHz | 600 Hz · 6 kHz · 14 kHz | From dub-dark to clear |
+| Reverb damping (plate and hall) | 0 to 100% | 10 · default · 85% | The ends were a tail with no top at all and one that never darkens |
+
+`knob_home(effect_id, param_idx, desc)` returns a knob's home position (0.0, 0.5 or
+1.0). The pedal guide (`sonido pedal controls --text <effect>`) prints each knob's
+sweep from these functions.
 
 ```rust
 use sonido_platform::knob_mapping::{knob_map, knob_to_param, NULL_KNOB};
@@ -240,32 +257,36 @@ for k in 0..6 {
 
 `EffectSlot::apply_knobs()` does exactly this.
 
-To change what noon sounds like, change the effect's default (descriptor and
+To change what home sounds like, change the effect's default (descriptor and
 `Params::default` together; `ParamDescriptor::with_default` sets it on a factory
 descriptor), then re-run the level calibration
 (`cargo run -p sonido-effects --example calibrate --release`) so the new default
-stays level-matched. The jam's setup page biases its own three knobs the same way
-(`adc_to_param_biased`, noon at the default): input −12..+12 dB and master −60..+12 dB
-with 0 dB at noon, morph time 0.2 to 5 s (logarithmic) with 1 s at noon. `adc_to_param()`
-(linear mapping) remains available for controls with no sweet spot.
+stays level-matched. The jam's setup page biases its own three knobs with
+`sonido_platform::adc_to_param_biased(desc, noon, normalized)`
+(`crates/sonido-platform/src/param_map.rs`), which splits the travel at noon the same
+way: input −12..+12 dB and master −60..+12 dB with 0 dB at noon, morph time 0.2 to 5 s
+(logarithmic) with 1 s at noon. `adc_to_param()` (linear mapping) remains available
+for controls with no sweet spot.
 
 ### Knob Mapping Verification
 
 The mapping functions are in `sonido-platform`, which builds on the host, so
 `param_map.rs` and `knob_mapping.rs` have their own unit tests
-(`cargo test -p sonido-platform`). Two integration tests run the real
-`adc_to_param_biased` against every registered effect:
+(`cargo test -p sonido-platform`), and two integration tests run the real functions
+against the registered effects:
 
 | Test | What it catches |
 |------|----------------|
-| `noon_mapping.rs` `biased_mapping_endpoints` (sonido-effects) | Dead zone where knob 0→min or knob 1→max fails, for every writable parameter |
-| `noon_mapping.rs` `noon_is_the_default` | Knob center doesn't select the descriptor default |
-| `noon_mapping.rs` `biased_mapping_monotonic` | Non-monotonic output from the biased split |
-| `knob_calibration.rs` `noon_is_level_matched_and_extremes_are_usable` (sonido-platform) | A jam effect at noon more than ±1.5 dB (integrated LUFS) from the dry guitar; a knob extreme outside −15..+8 dB (K3, the level knob: −30..+13 dB) or non-finite |
+| `knob_mapping.rs` `every_knob_sweeps_end_to_end_through_its_default` | A knob of any mapped effect that misses an end of its sweep, whose home does not select the default, or that turns back on itself |
+| `knob_mapping.rs` `no_knob_has_a_dead_half` | A stretch of travel that changes nothing: more than one option of a three-way selector, or any at all on a continuous control |
+| `knob_mapping.rs` `sweeps_hold_their_defaults` | A voiced end outside the descriptor's range, or a sweep that leaves the default off the knob |
+| `noon_mapping.rs` (sonido-effects) | `adc_to_param_biased` over every writable parameter of every effect: the ends reach min/max, noon is the default, the mapping never reverses |
+| `knob_calibration.rs` `home_is_level_matched_and_extremes_are_usable` (sonido-platform) | A jam effect at home more than ±1.5 dB (integrated LUFS) from the dry guitar; a knob extreme outside −15..+8 dB (K3, the level knob: −30..+13 dB) or non-finite |
 
-`knob_calibration.rs` drives each of the 8 `JAM_EFFECT_IDS` through its `knob_map`
-and `knob_to_param` with a synthetic strummed guitar peaking at −20 dBFS
-(`sonido_analysis::signals::strummed_guitar`); `--nocapture` prints the table.
+`knob_calibration.rs` drives each of the 8 `JAM_EFFECT_IDS`, and the hall reverb a
+saved jam may still hold, through its `knob_map` and `knob_to_param` with a synthetic
+strummed guitar peaking at −20 dBFS (`sonido_analysis::signals::strummed_guitar`);
+`--nocapture` prints the table.
 
 **READ_ONLY diagnostic params** are metering outputs that no knob can write. The
 mapping tests skip them and no knob map points at them:
@@ -725,7 +746,7 @@ output-side.
 |---------|---------------|--------|
 | `tone_out.rs` | DAC → analog output path | 440 Hz sine wave to output jack |
 | `square_out.rs` | DAC → analog output path (max amplitude) | 1 kHz full-scale square wave to output jack |
-| `hothouse_diag.rs` | Audio passthrough + input levels + 6 knobs + GPIO (FS, toggles) | `AUDIO in=-46.8dBFS ... \| K1=... \| FS1=... T3=...` via USB serial every 2 seconds |
+| `hothouse_diag.rs` | Audio passthrough + input levels + 6 knobs (position and noise) + GPIO (FS, toggles) | `AUDIO in=-46.8dBFS ... \| K1=... \| FS1=... T3=...` and `MOVED K1=...` via USB serial every 2 seconds |
 
 #### Build & Flash
 
@@ -755,7 +776,16 @@ Output repeats every 2 seconds:
 
 ```
 AUDIO in=-46.8dBFS rms=0.0045 peak=0.0078 | K1=0.51 K2=0.00 K3=1.00 K4=0.25 K5=0.75 K6=0.33 | FS1=OFF FS2=OFF T1=MID T2=MID T3=UP
+MOVED K1=0.0% K2=0.0% K3=0.0% K4=0.0% K5=0.0% K6=0.0%
 ```
+
+`MOVED` is how much of its travel each knob's reading covered in those 2 seconds. A
+knob nobody touches reads 0.0%, because the control task holds a reading until it
+moves 0.15% (`KNOB_HYSTERESIS`); anything above that on a resting knob is noise from
+the pot or the ADC, and above about 1.5% it could flip a pick knob between two
+effects. To check a knob: rest it and read 0.0%; turn it fully left and right and
+read 0.00 and 1.00; turn K1 past noon (LED 1 lights) and see that no other knob's
+reading shifts.
 
 #### Diagnostic Test Sequence
 
@@ -784,7 +814,8 @@ When debugging audio issues on the Hothouse, run these in order:
      is output-only.
    - **RMS changes when a cable/instrument is plugged in** → the codec ADC is
      reading a real signal, so the analog input path works.
-   - **K1 to K6 values respond to knob turns** → the ADC and control path work.
+   - **K1 to K6 values respond to knob turns**, reach 0.00 and 1.00, and read
+     `MOVED` 0.0% at rest → the ADC and control path work.
 
 ### Build & Flash Reference
 
@@ -941,19 +972,27 @@ every T2 position and are saved with the jam in the state sector.
 
 **Picking effects.** A pick knob's travel is nine equal zones: fully left is an
 empty slot, then `JAM_EFFECT_IDS` in order (distortion, bitcrusher, filter, ringmod,
-chorus, phaser, delay, reverb). A knob near a zone's edge stays in its zone until it
-is 15% of a zone past it (`pick_zone`), and a pick loads only once the knob has
-rested in its zone for 0.3 s (`PICK_SETTLE_TICKS` = 30 polls), so sweeping past
+chorus, phaser, delay, plate_reverb). A knob near a zone's edge stays in its zone
+until it is 15% of a zone past it (`pick_zone`), and a pick loads only once the knob
+has rested in its zone for 0.3 s (`PICK_SETTLE_TICKS` = 30 polls), so sweeping past
 effects does not build each one. A newly picked effect starts at its voiced defaults
-(what noon gives on every knob), with A and B equal. A pick that would take the jam
-past the pedal's CPU rule (`cycle_table::chain_fits`, see
-[Chain Configurations](#chain-configurations)) is refused, and LED 1 blinks 4 (over
-budget); with a reverb loaded that rules out a second reverb, and next to reverb and
-distortion only filter, ringmod or bitcrusher fit.
+(what every knob's home position gives), with A and B equal.
+
+**Every pick loads.** Any three of the palette run within the pedal's CPU rule
+(`cycle_table::chain_fits`, see [Chain Configurations](#chain-configurations)): the
+heaviest jam the pick knobs can make, three plates, is estimated at 68.8% of a block
+against the 80% limit. That is why the jam's reverb is the plate (73,000 cycles) and
+not the hall (`reverb`, 198,000 cycles, 62% of a block by itself). With the hall in
+the palette, a pick that took the jam past the rule was refused with LED 1 blinking
+4: the hall after distortion and delay, or anything from chorus up beside distortion
+and the hall. A jam saved by earlier firmware keeps a hall it holds, and its knobs
+still edit it (the pedal tracks each slot's effect by UID, `Pedal::want`); only
+beside such a hall can a pick still be refused (LED 1 blinks 4, over budget, and the
+slot keeps what it had). Turning that slot's own pick knob replaces the hall.
 
 **A/B editing.** With T2 up the knobs write the focused (T1) slot's A state, with T2
 down its B state, through the effect's `knob_map` and `knob_to_param` (noon = the
-descriptor default, see [Biased Knob Mapping](#biased-knob-mapping-noon--default)):
+descriptor default, see [Knob Sweeps](#knob-sweeps-home--default)):
 K1 the effect's extra control, K2 its mix, K3 its output level, and K4 to K6 its three
 main controls ([Jam Effect List](#jam-effect-list-and-knob-mapping)). The first move
 out of A seeds each slot's B as a copy of A, so a slot whose B was never edited does
@@ -1209,7 +1248,7 @@ bootloader then starts whatever is in QSPI.
 
 | LED | Meaning |
 |-----|---------|
-| LED1 (over FS1, on/off) | Lit while the pedal is on, dark when off. Blinks the rig's position after a rig change, or an error code for a refused rig or a refused jam pick (4: over budget) |
+| LED1 (over FS1, on/off) | Lit while the pedal is on, dark when off. Blinks the rig's position after a rig change, or an error code for a refused rig (or, beside a hall reverb from a saved jam, a refused jam pick: 4, over budget) |
 | LED2 (over FS2, time) | T2 up or down: a 70 ms flash on every beat of the tapped tempo (`BEAT_FLASH_S`). T2 in the middle, where FS2 glides: dark at A, lit at B, flickering while it glides. Dark when off |
 
 Each LED shows what the footswitch below it does (`controls::led1` / `led2` in
@@ -1232,13 +1271,16 @@ by this position, so the list can change order:
 | Zone | Effect ID | `knob_map` (K1 to K6 → param index) | K1 · K2 · K3 \| K4 · K5 · K6 |
 |---:|---|---|---|
 | 1 | `distortion` | `[5, 4, 2, 0, 1, 3]` | dynamics · mix · output \| drive · tone · shape |
-| 2 | `bitcrusher` | `[—, 3, 4, 0, 1, 2]` | unused · mix · output \| bits · downsample · jitter |
+| 2 | `bitcrusher` | `[—, 3, 4, 0, 1, 2]` | unused · mix · output \| bit depth (up crushes more) · downsample · jitter |
 | 3 | `filter` | `[—, —, 2, 0, 1, 3]` | unused · unused · output \| cutoff · resonance · type |
 | 4 | `ringmod` | `[—, 3, 4, 0, 1, 2]` | unused · mix · output \| frequency · depth · waveform |
 | 5 | `chorus` | `[3, 2, 8, 0, 1, 4]` | voices · mix · output \| rate · depth · feedback |
 | 6 | `phaser` | `[2, 4, 9, 0, 1, 3]` | stages · mix · output \| rate · depth · feedback |
 | 7 | `delay` | `[3, 2, 9, 0, 1, 4]` | ping-pong · mix · output \| time · feedback · feedback LP |
-| 8 | `reverb` | `[3, 4, 7, 0, 1, 2]` | pre-delay · mix · output \| room size · decay · damping |
+| 8 | `plate_reverb` | `[2, 6, 7, 5, 0, 1]` | pre-delay · mix · output \| size · decay · damping |
+
+The hall (`reverb`, `[3, 4, 7, 0, 1, 2]`) keeps the same layout, pre-delay · mix ·
+output \| room size · decay · damping, for a saved jam that still holds it.
 
 A dash in a map is `NULL_KNOB` (knob unused). The Hothouse's knobs are in two rows,
 and every map follows the pedal's knob rule:
@@ -1248,12 +1290,12 @@ and every map follows the pedal's knob rule:
 | Top: levels and extras | K1 | A secondary control (stages, voices, ping-pong, pre-delay, …) |
 | | K2 | The wet/dry mix, when the effect has one |
 | | K3 | A volume: the effect's output level (the master on the setup page and in the factory rigs) |
-| Bottom: the sound | K4 K5 K6 | The three controls that shape the effect most; K4 is always its main control (param 0) |
+| Bottom: the sound | K4 K5 K6 | The three controls that shape the effect most, the main one on K4 |
 
 The maps are defined in `knob_map()` in `crates/sonido-platform/src/knob_mapping.rs`,
 keyed by registry ID (it also maps 7 effects that are not in the jam).
 `knob_to_param()` in the same file turns a 0 to 1 knob reading into a parameter
-value on the biased curve:
+value along the knob's sweep ([Knob Sweeps](#knob-sweeps-home--default)):
 
 ```rust
 pub const NULL_KNOB: u8 = 0xFF; // sentinel for unmapped knobs
@@ -1271,7 +1313,7 @@ pub fn knob_map(effect_id: &str) -> Option<[u8; 6]> {
 ```
 
 The map's unit tests check the rule for every jam effect (`k3_is_the_level_and_the_sound_is_below`:
-K3 mapped, K4 = param 0).
+K3 is the output level, K4 to K6 are mapped).
 
 Jam effects are built like every rig's, by UID through the registry
 (`patch_loader::make_effect`).
@@ -1312,21 +1354,22 @@ curated.
    implementation (the `descriptor(index)` calls in the kernel file). Use `NULL_KNOB`
    (0xFF) for unused knobs and follow the knob rule: K1 a secondary control, K2 the
    mix, K3 the output level, K4 to K6 the three main controls with K4 the main one
-   (param 0). Add its ID to `jam_ids()` in that file's tests, which check every jam
-   effect against the rule. Add a knob floor in `knob_min_override()` if the bottom
-   of a range is unusable on guitar.
+   . That file's tests check every mapped effect against the rule and sweep every
+   knob. Give a knob its own ends in `knob_ends()` if part of a range is unusable on
+   guitar.
 
-3. **Voice it at noon.** Noon is the descriptor default, so the defaults must be
-   the sweet spot, level-matched by the effect's calibration (re-run
+3. **Voice it at home.** A knob's home is the descriptor default, so the defaults
+   must be the sweet spot, level-matched by the effect's calibration (re-run
    `cargo run -p sonido-effects --example calibrate --release` after changing them).
 
 4. **Test it on the host:**
    ```bash
    cargo test -p sonido-platform --test knob_calibration -- --nocapture
    ```
-   which checks the new effect at noon and at every knob's extremes. Its
+   which checks the new effect at home and at every knob's extremes. Its
    `EFFECT_CYCLES` entry (all 36 effects are measured) determines which effects it
-   can share the jam with.
+   can share the jam with: keep the palette's three heaviest within the rule
+   (`any_three_jam_effects_fit` in `cycle_table.rs`'s tests), so that no pick is refused.
 
 5. **Build and verify** (the image must stay within the 480 KB BOOT_SRAM limit):
    ```bash
@@ -1615,7 +1658,10 @@ plus `NODE_OVERHEAD_CYCLES` (400) per node, and the total must stay within
 | Preamp → Wah → Distortion → Chorus | ~25 KB | 38.6% | yes |
 | Preamp → Distortion → Chorus → Delay(2s) | ~801 KB | 41.8% | yes |
 | Preamp → Tape → Flanger → Delay(2s) | ~788 KB | 58.3% | yes |
-| Distortion → Reverb → Ringmod (the heaviest jams) | ~119 KB | 79.4% | yes |
+| Distortion → Delay → Plate reverb (a jam) | ~883 KB | 46.6% | yes |
+| Plate reverb × 3 (the heaviest jam the pick knobs can make) | ~319 KB | 68.8% | yes |
+| Distortion → Reverb → Ringmod (the hall beside two light effects) | ~119 KB | 79.4% | yes |
+| Distortion → Delay → Reverb (the hall: refused, which is why the jam offers the plate) | ~895 KB | 85.7% | no |
 | Compressor → Distortion → Reverb | ~119 KB | 89.4% | no |
 | Preamp → Distortion → Chorus → Delay → Reverb | ~919 KB | 103.8% | no |
 | Reverb, Reverb | ~237 KB | 124.0% | no |
