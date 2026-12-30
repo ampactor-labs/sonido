@@ -2,10 +2,11 @@
 //!
 //! One rule decides whether a rig runs on the pedal, used by the editor's
 //! export check (through `sonido_patch::validate_for_pedal`) and by the pedal
-//! itself, which refuses rigs sent over USB and skips jam effects that would
-//! break it: the measured worst blocks of a rig's effects, plus
-//! [`NODE_OVERHEAD_CYCLES`] per node, must stay within [`CHAIN_FRACTION`] of
-//! the block budget ([`chain_cycles`], [`chain_fits`]). Keyed by stable effect
+//! itself, which refuses rigs sent over USB: the measured worst blocks of a
+//! rig's effects, plus [`NODE_OVERHEAD_CYCLES`] per node, must stay within
+//! [`CHAIN_FRACTION`] of the block budget ([`chain_cycles`], [`chain_fits`]).
+//! Any three of the jam's own palette fit (`any_three_jam_effects_fit`), so
+//! picking an effect on the pedal is never refused. Keyed by stable effect
 //! UID ([`sonido_registry::EFFECT_UIDS`](../sonido_registry/constant.EFFECT_UIDS.html)).
 //!
 //! # Measured on a Daisy Seed
@@ -194,10 +195,24 @@ mod tests {
     }
 
     #[test]
-    fn heaviest_jam_fits_and_two_reverbs_do_not() {
+    fn the_hall_fits_beside_light_effects_only() {
         // distortion → reverb → bitcrusher: measured on the pedal at 89% peak.
         assert!(chain_fits([1, 11, 17]));
+        // distortion → delay → reverb, a guitarist's first chain, does not fit.
+        assert!(!chain_fits([1, 6, 11]));
         assert!(!chain_fits([11, 11]));
         assert!(!chain_fits([99]));
+    }
+
+    /// The jam never refuses a pick: its heaviest effect three times over
+    /// stays within the rule.
+    #[test]
+    fn any_three_jam_effects_fit() {
+        let heaviest = sonido_registry::JAM_EFFECT_IDS
+            .iter()
+            .map(|id| sonido_registry::effect_uid(id).unwrap())
+            .max_by_key(|uid| effect_cycles(*uid).unwrap())
+            .unwrap();
+        assert!(chain_fits([heaviest; 3]), "three of uid {heaviest}");
     }
 }

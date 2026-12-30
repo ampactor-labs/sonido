@@ -34,14 +34,16 @@
 //! |---------|-----|-----|
 //! | T1 | Which slot the knobs edit (1 / 2 / 3) | — |
 //! | T3 | Routing: Linear / Parallel / Fan | — |
-//! | Knobs, T2 up or down | The T1 slot's A or B sound (`knob_map`); a knob takes over once moved | The rig's six macros |
+//! | Knobs, T2 up or down | The T1 slot's A or B sound (`knob_map`, each knob voiced by `knob_to_param`); a knob takes over once moved | The rig's six macros |
 //! | Knobs, T2 middle | The setup page: K1 input, K2 morph time, K3 master; K4 K5 K6 pick slot 1, 2, 3's effect (fully left: empty) | The rig's six macros (factory rigs: K1 input, K2 morph time, K3 master, K4–K6 the rig's sound) |
 //!
 //! At power-on: hold FS1 to start in the jam, both footswitches to start the
 //! USB bootloader (DFU) for a firmware update (`sonido pedal update` can
-//! also request it over USB). A picked effect loads once its knob rests, starts at
-//! its voiced defaults, and is refused (LED 1 blinks 4) if it would take the
-//! jam past the CPU rule (`sonido_platform::cycle_table::chain_fits`).
+//! also request it over USB). A picked effect loads once its knob rests and
+//! starts at its voiced defaults. Any three of the palette fit the CPU rule
+//! (`sonido_platform::cycle_table::chain_fits`), so a pick always loads; only
+//! beside a heavier effect that a saved jam still holds (the hall reverb) is
+//! one refused (LED 1 blinks 4).
 //!
 //! # USB
 //!
@@ -111,7 +113,7 @@ use sonido_patch::pedal::{
 use sonido_patch::{Patch, PatchPlayer, SECTOR_SIZE};
 use sonido_platform::knob_mapping::{self, NULL_KNOB};
 use sonido_platform::{adc_to_param_biased, cycle_table};
-use sonido_registry::{EFFECT_UIDS, EffectRegistry, JAM_EFFECT_IDS, effect_uid};
+use sonido_registry::{EFFECT_UIDS, EffectRegistry, JAM_EFFECT_IDS, effect_by_uid, effect_uid};
 
 bind_interrupts!(struct Irqs {
     OTG_FS => usb::InterruptHandler<peripherals::USB_OTG_FS>;
@@ -218,9 +220,9 @@ struct Pedal {
     /// Bank slots holding a decodable rig.
     bank: [bool; PATCH_SLOT_COUNT],
     jam: [Option<JamSlot>; JAM_SLOTS],
-    /// Per jam slot: 0 = empty, `n` = `JAM_EFFECT_IDS[n - 1]` (the pick
-    /// knob's zone).
-    cursor: [usize; JAM_SLOTS],
+    /// Per jam slot: the effect it should hold, by UID (`None`: empty). A
+    /// pick sets it; the next jam load makes `jam` agree.
+    want: [Option<u16>; JAM_SLOTS],
     /// Per jam slot: B has been seeded from A (on the first move out of A).
     b_ready: [bool; JAM_SLOTS],
     topology: Topology,
@@ -281,20 +283,20 @@ impl Pedal {
         }
     }
 
-    fn cursor_uid(cursor: usize) -> Option<u16> {
-        cursor
-            .checked_sub(1)
-            .and_then(|i| JAM_EFFECT_IDS.get(i))
-            .and_then(|id| effect_uid(id))
+    /// Whether jam slot `slot` holding `uid` keeps the jam within the CPU
+    /// rule. Empty always fits, and so do any three of `JAM_EFFECT_IDS`; a
+    /// heavier effect from a saved jam (the hall reverb) may not.
+    fn fits(&self, slot: usize, uid: Option<u16>) -> bool {
+        let uids = (0..JAM_SLOTS).filter_map(|s| if s == slot { uid } else { self.want[s] });
+        uid.is_none() || cycle_table::chain_fits(uids)
     }
+}
 
-    /// Whether jam slot `slot` holding `cursor` keeps the jam within the CPU
-    /// rule. Empty always fits.
-    fn fits(&self, slot: usize, cursor: usize) -> bool {
-        let uids = (0..JAM_SLOTS)
-            .filter_map(|s| Self::cursor_uid(if s == slot { cursor } else { self.cursor[s] }));
-        cursor == 0 || cycle_table::chain_fits(uids)
-    }
+/// The effect a pick knob's zone selects: zone 0 (fully left) is an empty
+/// slot, then `JAM_EFFECT_IDS` in order.
+fn zone_uid(zone: usize) -> Option<u16> {
+    let id = JAM_EFFECT_IDS.get(zone.checked_sub(1)?)?;
+    effect_uid(id)
 }
 
 /// Everything the audio callback keeps between blocks.
@@ -334,6 +336,17 @@ struct Cb {
     out_peak: f32,
     out_energy: f32,
     metered: u32,
+}
+
+impl Cb {
+    /// Where the morph is: 0 at A, 1 at B, the glide's position in between.
+    fn morph_position(&self) -> f32 {
+        match self.mode {
+            Mode::A => 0.0,
+            Mode::B => 1.0,
+            Mode::Morph => self.morph_t,
+        }
+    }
 }
 
 fn mark_dirty() {
@@ -406,26 +419,21 @@ async fn main(spawner: embassy_executor::Spawner) {
 
     embassy_time::Timer::after_millis(30).await;
     let topology = Topology::from_toggle(CONTROLS.read_toggle(2));
-    let mut jam: [Option<JamSlot>; JAM_SLOTS] = Default::default();
-    let mut cursor = [0usize; JAM_SLOTS];
-    let mut b_ready = [false; JAM_SLOTS];
-    for (s, slot) in state.jam.into_iter().enumerate() {
-        // Keep only jam effects the scroll list knows.
-        if let Some(slot) = slot
-            && let Some(i) = JAM_EFFECT_IDS
-                .iter()
-                .position(|id| effect_uid(id) == Some(slot.effect_uid))
-        {
-            cursor[s] = i + 1;
-            b_ready[s] = slot.params_a != slot.params_b;
-            jam[s] = Some(slot);
-        }
-    }
+    // Keep every saved jam effect the knobs can edit: the palette, and an
+    // effect an earlier palette offered (the hall reverb).
+    let jam = state.jam.map(|slot| {
+        slot.filter(|slot| {
+            effect_by_uid(slot.effect_uid).is_some_and(|id| knob_mapping::knob_map(id).is_some())
+        })
+    });
+    let want = core::array::from_fn(|s| jam[s].as_ref().map(|slot| slot.effect_uid));
+    let b_ready =
+        core::array::from_fn(|s| jam[s].as_ref().is_some_and(|j| j.params_a != j.params_b));
     let mut pedal = Pedal {
         active: RigRef::Jam,
         bank,
         jam,
-        cursor,
+        want,
         b_ready,
         topology,
         settings: state.settings,
@@ -706,12 +714,7 @@ fn control_tick(cb: &mut Cb) {
             cb.glide = 0.0;
         }
     }
-    let t = match cb.mode {
-        Mode::A => 0.0,
-        Mode::B => 1.0,
-        Mode::Morph => cb.morph_t,
-    };
-    player.set_morph_position(t);
+    player.set_morph_position(cb.morph_position());
     player.apply_controls();
 
     // ── LEDs: each shows what the footswitch below it does ──
@@ -852,15 +855,10 @@ fn seed_b(pedal: &mut Pedal, player: &mut PatchPlayer) {
 /// map, once each knob has been moved (touch takeover).
 fn edit_jam_slot(cb: &mut Cb, pedal: &mut Pedal, player: &mut PatchPlayer) {
     let s = cb.focused;
-    let (Some(node), Some(id)) = (
-        pedal.nodes[s],
-        pedal.cursor[s]
-            .checked_sub(1)
-            .and_then(|i| JAM_EFFECT_IDS.get(i)),
-    ) else {
+    let (Some(node), Some(slot)) = (pedal.nodes[s], pedal.jam[s].as_mut()) else {
         return;
     };
-    let Some(slot) = pedal.jam[s].as_mut() else {
+    let Some(id) = effect_by_uid(slot.effect_uid) else {
         return;
     };
     let corner = usize::from(cb.mode == Mode::B);
@@ -897,8 +895,9 @@ fn edit_jam_slot(cb: &mut Cb, pedal: &mut Pedal, player: &mut PatchPlayer) {
 /// master, like the factory rigs; K4 K5 K6 pick slot 1, 2, 3's effect. A
 /// pick knob's travel is equal zones, fully left empty and then
 /// `JAM_EFFECT_IDS`; the pick loads once the knob has rested in its zone for
-/// [`PICK_SETTLE_TICKS`], and is refused (LED 1 blinks the over-budget code)
-/// if the jam would break the CPU rule.
+/// [`PICK_SETTLE_TICKS`]. Any three of the palette fit the CPU rule, so a
+/// pick is refused (LED 1 blinks the over-budget code) only beside a heavier
+/// effect a saved jam still holds.
 fn setup_page(cb: &mut Cb, pedal: &mut Pedal) {
     let [(input, _), (time, _), (master, _)] = &controls::SETUP_LEVELS;
     let settings = &mut pedal.settings;
@@ -928,11 +927,12 @@ fn setup_page(cb: &mut Cb, pedal: &mut Pedal) {
             continue;
         }
         cb.pick_held[s] = cb.pick_held[s].saturating_add(1);
-        if cb.pick_held[s] != PICK_SETTLE_TICKS || zone == pedal.cursor[s] {
+        let uid = zone_uid(zone);
+        if cb.pick_held[s] != PICK_SETTLE_TICKS || uid == pedal.want[s] {
             continue;
         }
-        if pedal.fits(s, zone) {
-            pedal.cursor[s] = zone;
+        if pedal.fits(s, uid) {
+            pedal.want[s] = uid;
             pedal.b_ready[s] = false;
             request(RigRef::Jam);
             mark_dirty();
@@ -1027,7 +1027,7 @@ async fn load(rig: RigRef) -> Result<(), LoadError> {
                 }
             }
             for s in 0..JAM_SLOTS {
-                let want = Pedal::cursor_uid(pedal.cursor[s]);
+                let want = pedal.want[s];
                 let have = pedal.jam[s].as_ref().map(|j| j.effect_uid);
                 if want != have {
                     kept[s] = None;
@@ -1060,7 +1060,7 @@ async fn load(rig: RigRef) -> Result<(), LoadError> {
             .then(|| (0..JAM_SLOTS).find(|&s| jam_nodes[s] == Some(i)))
             .flatten()
             .and_then(|s| kept[s].take())
-            .zip(sonido_registry::effect_by_uid(node.effect_uid));
+            .zip(effect_by_uid(node.effect_uid));
         effects.push(
             reused.or_else(|| patch_loader::make_effect(registry, node.effect_uid, SAMPLE_RATE)),
         );
@@ -1073,12 +1073,7 @@ async fn load(rig: RigRef) -> Result<(), LoadError> {
     let result = match built {
         Ok(mut player) => {
             if let Some(cb) = unsafe { CB.as_ref() } {
-                let t = match cb.mode {
-                    Mode::A => 0.0,
-                    Mode::B => 1.0,
-                    Mode::Morph => cb.morph_t,
-                };
-                player.set_morph_position(t);
+                player.set_morph_position(cb.morph_position());
             }
             if rig != RigRef::Jam {
                 for k in 0..6 {
@@ -1308,14 +1303,8 @@ async fn handle(kind: u8, arg: u8, payload: &[u8]) -> (Reply, u8, Vec<u8>) {
             (Reply::Sector, 0, sector)
         }
         Some(Request::Status) => {
-            let (active, morph) = shared(|pedal, cb| {
-                let morph = match cb.mode {
-                    Mode::A => 0,
-                    Mode::B => 255,
-                    Mode::Morph => (cb.morph_t * 255.0) as u8,
-                };
-                (pedal.active, morph)
-            });
+            let (active, morph) =
+                shared(|pedal, cb| (pedal.active, (cb.morph_position() * 255.0) as u8));
             let status = Status {
                 active,
                 bypassed: BYPASSED.load(Ordering::Relaxed),
@@ -1370,12 +1359,8 @@ async fn load_report_task() {
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
-            let slots: [&'static str; JAM_SLOTS] = core::array::from_fn(|s| {
-                pedal.cursor[s]
-                    .checked_sub(1)
-                    .and_then(|i| JAM_EFFECT_IDS.get(i).copied())
-                    .unwrap_or("-")
-            });
+            let slots: [&'static str; JAM_SLOTS] =
+                core::array::from_fn(|s| pedal.want[s].and_then(effect_by_uid).unwrap_or("-"));
             (levels, slots, pedal.topology, pedal.active)
         });
         let (in_peak, in_rms, out_peak, out_rms) = levels;
