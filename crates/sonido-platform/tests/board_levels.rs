@@ -108,16 +108,17 @@ fn a_hot_guitar_through_a_full_board_does_not_clip() {
 
 /// Every one of the 27 boards with each test guitar. At the nominal level
 /// with every knob fully right there is 6 dB of headroom. A guitar 12 dB
-/// hotter reaches the effects' own soft limiters (their knee is at
-/// −0.9 dBFS) on the loudest boards, and never the converter's hard clip at
+/// hotter with every knob at noon stays under the board's soft limiter (its
+/// knee is at −0.9 dBFS); with every knob fully right the loudest board
+/// reaches into it, and nothing reaches the converter's hard clip at
 /// 0 dBFS.
 #[test]
 #[ignore = "minutes unoptimized; run with --release"]
 fn no_board_clips() {
     for (peak_in, knobs, ceiling) in [
         (NOMINAL_PEAK_DBFS, 1.0f32, -6.0f32),
-        (-8.0, 0.5, -0.5),
-        (-8.0, 1.0, -0.5),
+        (-8.0, 0.5, -0.9),
+        (-8.0, 1.0, 0.0),
     ] {
         let guitars = guitars(peak_in);
         let mut loudest = (f32::MIN, String::new());
@@ -179,13 +180,13 @@ fn rms_db(x: &[f32]) -> f32 {
     db((x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt())
 }
 
-/// The seconds a plate's tail takes to fall 60 dB after the guitar stops,
-/// from a straight line through its decay between −5 and −35 dB.
-fn plate_rt60(length_knob: f32) -> f32 {
+/// The seconds the habitat's tail takes to fall 60 dB after the guitar
+/// stops, from a straight line through its decay between −5 and −35 dB.
+fn habitat_rt60(harmony_knob: f32) -> f32 {
     let mut board = measure::board();
     board.set_panel(&Panel {
         lower: [0.5, 0.0, 1.0],
-        ..solo(SPACE, 2, 1.0, length_knob)
+        ..solo(SPACE, 2, 1.0, harmony_knob)
     });
     let burst = hiss(-20.0);
     let mut energy = Vec::new();
@@ -214,6 +215,124 @@ fn plate_rt60(length_knob: f32) -> f32 {
             * 0.05
     };
     (at(35.0) - at(5.0)) * 2.0
+}
+
+/// One note held and picked again every half second: a stack of harmonics
+/// like the test guitars' strings, peaking at `peak`.
+fn held_note(freq: f32, peak: f32) -> Vec<f32> {
+    let n = (measure::SECONDS * SR) as usize;
+    let mut out = vec![0.0f32; n];
+    let mut start = 0;
+    while start < n {
+        for (i, sample) in out[start..].iter_mut().enumerate() {
+            let t = i as f32 / SR;
+            let mut sum = 0.0;
+            for h in 1..=12 {
+                let tau = 0.9 / (1.0 + 0.35 * (h as f32 - 1.0));
+                sum += (1.0 / h as f32)
+                    * (-t / tau).exp()
+                    * (std::f32::consts::TAU * freq * h as f32 * t).sin();
+            }
+            *sample += sum * (1.0 - (-t / 0.002).exp());
+        }
+        start += (0.5 * SR) as usize;
+    }
+    let max = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    for v in &mut out {
+        *v *= peak / max;
+    }
+    out
+}
+
+/// How much of `freq` a signal holds (one Hann-windowed Fourier bin), dB.
+fn level_at(x: &[f32], freq: f32) -> f32 {
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (i, v) in x.iter().enumerate() {
+        let window = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / x.len() as f64).cos();
+        let phase = std::f64::consts::TAU * f64::from(freq) * i as f64 / f64::from(SR);
+        re += f64::from(*v) * window * phase.cos();
+        im += f64::from(*v) * window * phase.sin();
+    }
+    10.0 * ((re * re + im * im).max(1e-30)).log10() as f32
+}
+
+/// The most the CPU rule is asked for while everything on the panel is
+/// flipped and stomped at random, 10 ms apart at the fastest, with a reverb
+/// stopped in mid-tail reset three ticks later; and the panel at that moment.
+fn flip_storm() -> (u32, Panel) {
+    let mut board = measure::board();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) % n
+    };
+    let tone: Vec<f32> = (0..480)
+        .map(|i| 0.1 * (std::f32::consts::TAU * 220.0 * i as f32 / SR).sin())
+        .collect();
+    let mut panel = Panel::NOON;
+    let mut away = Vec::new();
+    let mut peak = (0u32, Panel::NOON);
+    for tick in 0..20_000u32 {
+        if random(3) == 0 {
+            match random(6) {
+                0 => panel.dirt_on = !panel.dirt_on,
+                1 => panel.space_on = !panel.space_on,
+                2 => panel.lower[MOTION] = if random(2) == 0 { 0.0 } else { 0.5 },
+                3 => panel.toggles[DIRT] = random(3) as u8,
+                4 => panel.toggles[MOTION] = random(3) as u8,
+                _ => panel.toggles[SPACE] = random(3) as u8,
+            }
+        }
+        board.set_panel(&panel);
+        if board.load_cycles() > peak.0 {
+            peak = (board.load_cycles(), panel);
+        }
+        for block in tone.chunks(32) {
+            let (mut l, mut r) = (block.to_vec(), block.to_vec());
+            board.process(&mut l, &mut r);
+        }
+        while let Some((index, mut effect)) = board.take_dirty() {
+            effect.reset();
+            away.push((tick + 3, index, effect));
+        }
+        while let Some(i) = away.iter().position(|(due, ..)| *due <= tick) {
+            let (_, index, effect) = away.swap_remove(i);
+            board.give_clean(index, effect);
+        }
+    }
+    peak
+}
+
+/// The CPU rule's sum, in cycles per block, tick by tick (10 ms) after the
+/// space toggle goes from `from` to `to` with the distortion and the chorus
+/// on and a tone playing.
+fn load_through_a_flip(from: u8, to: u8) -> Vec<u32> {
+    let mut board = measure::board();
+    let tone: Vec<f32> = (0..480)
+        .map(|i| 0.1 * (std::f32::consts::TAU * 220.0 * i as f32 / SR).sin())
+        .collect();
+    let mut panel = Panel {
+        toggles: [0, 0, from],
+        ..Panel::NOON
+    };
+    let mut loads = Vec::new();
+    for tick in 0..140 {
+        if tick == 100 {
+            panel.toggles[SPACE] = to;
+        }
+        board.set_panel(&panel);
+        if tick >= 100 {
+            loads.push(board.load_cycles());
+        }
+        for block in tone.chunks(32) {
+            let (mut l, mut r) = (block.to_vec(), block.to_vec());
+            board.process(&mut l, &mut r);
+        }
+        board.clean();
+    }
+    loads
 }
 
 /// Prints the numbers the pedalboard's documentation quotes. Nothing here
@@ -328,14 +447,87 @@ fn report() {
         rms_db(&out) - rms_db(&noise)
     );
 
-    // ── The plate's length ──
-    println!("\nPlate reverb, seconds to fall 60 dB (length knob left / noon / right):");
+    // ── The habitat ──
+    println!("\nHarmonic habitat, seconds to fall 60 dB (harmony knob left / noon / right):");
     println!(
         "  {:.1} / {:.1} / {:.1}",
-        plate_rt60(0.0),
-        plate_rt60(0.5),
-        plate_rt60(1.0)
+        habitat_rt60(0.0),
+        habitat_rt60(0.5),
+        habitat_rt60(1.0)
     );
+    println!("\nHarmonic habitat, fully wet: what the harmony knob does to the tail, against");
+    println!("the knob fully left, dB (the note's fundamental / the whole tail's loudness):");
+    let peak = amplitude(NOMINAL_PEAK_DBFS);
+    let [strum, notes, mutes] = guitars(NOMINAL_PEAK_DBFS);
+    for (name, guitar, fundamental) in [
+        ("one held note, 110 Hz", held_note(110.0, peak), 110.0f32),
+        ("one held note, 220 Hz", held_note(220.0, peak), 220.0),
+        ("one held note, 440 Hz", held_note(440.0, peak), 440.0),
+        ("single-note line, E4 to E5", notes.1, 329.63),
+        ("strummed open E chord", strum.1, 82.41),
+        ("palm mutes, E2 and B2", mutes.1, 82.41),
+    ] {
+        let tail = |harmony: f32| play(&solo(SPACE, 2, 1.0, harmony), &guitar).out;
+        let plain = tail(0.0);
+        let row: Vec<String> = [0.5f32, 1.0]
+            .iter()
+            .map(|&harmony| {
+                let out = tail(harmony);
+                format!(
+                    "{:+.1} / {:+.1}",
+                    level_at(&out, fundamental) - level_at(&plain, fundamental),
+                    loudness(&out) - loudness(&plain)
+                )
+            })
+            .collect();
+        println!("  {name:>28}: noon {}, right {}", row[0], row[1]);
+    }
+
+    // ── The CPU rule ──
+    let budget = sonido_platform::cycle_table::CYCLE_BUDGET_PER_BLOCK as f32;
+    let percent = |cycles: u32| 100.0 * cycles as f32 / budget;
+    let cost = |uids: &[u16]| sonido_platform::cycle_table::chain_cycles(uids.iter().copied());
+    println!("\nCPU by the cost table, percent of a block (the rule allows 80):");
+    println!(
+        "  distortion + chorus + habitat, the heaviest three: {:.1}",
+        percent(cost(&[1, 3, 36]))
+    );
+    println!(
+        "  the same with the delay's echoes ringing out beside them: {:.1}",
+        percent(cost(&[1, 3, 36, 6]))
+    );
+    println!(
+        "  distortion + chorus + delay + plate: {:.1}",
+        percent(cost(&[1, 3, 6, 28]))
+    );
+    println!(
+        "  delay, plate and habitat at once with them, which the board never runs: {:.1}",
+        percent(cost(&[1, 3, 6, 28, 36]))
+    );
+    let (storm, panel) = flip_storm();
+    println!(
+        "  the most in 20,000 ticks of random flips and stomps: {:.1} ({panel:?})",
+        percent(storm)
+    );
+    for (from, to, what) in [
+        (1u8, 2u8, "delay into plate to habitat"),
+        (2, 1, "habitat to delay into plate"),
+        (0, 2, "delay to habitat"),
+        (2, 0, "habitat to delay"),
+    ] {
+        let loads = load_through_a_flip(from, to);
+        let mut steps = vec![format!("{:.1}", percent(loads[0]))];
+        for (tick, pair) in loads.windows(2).enumerate() {
+            if pair[1] != pair[0] {
+                steps.push(format!(
+                    "{:.1} from {} ms",
+                    percent(pair[1]),
+                    (tick + 1) * 10
+                ));
+            }
+        }
+        println!("  {what}: {}", steps.join(", "));
+    }
 
     // ── The delay's repeats ──
     println!("\nDelay, echoes louder than 40 dB under the first (time knob left / noon / right):");

@@ -9,7 +9,7 @@
 //! |--------|-----------|---------------|-------------|------------|----------|
 //! | Left, dirt | Distortion | Bitcrusher | Auto-wah | Drive, crush or sensitivity | Tone, downsample or wah frequency |
 //! | Middle, motion | Chorus | Phaser | Tremolo | Amount (fully left: off) | Speed |
-//! | Right, space | Delay | Delay into plate | Plate reverb | Mix | Delay time, or reverb length for the plate alone |
+//! | Right, space | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail leans to the notes |
 //!
 //! The left footswitch turns the dirt on and off and the right one the
 //! space; the LED over each is lit while its pedal is on. The motion pedal
@@ -33,21 +33,55 @@
 //!
 //! # Switching
 //!
-//! All eight effects stay loaded, so flipping a toggle or stomping a switch
+//! All nine effects stay loaded, so flipping a toggle or stomping a switch
 //! never drops the sound: the pedal going out and the one coming in crossfade
-//! over a few milliseconds. The delay and the plate keep their tails: turned
-//! off, they stop hearing the guitar and ring out.
+//! over a few milliseconds. The space pedals keep their tails: turned off,
+//! they stop hearing the guitar and ring out.
+//!
+//! A toggle reads as its middle position while its lever travels between up
+//! and down, so the board follows a toggle only once it has rested
+//! [`TOGGLE_SETTLE_S`] in a position: a flip from up to down never plays the
+//! pedal in the middle.
+//!
+//! # Headroom
+//!
+//! [`Board::process`] ends in a soft limiter: untouched below −0.9 dBFS,
+//! rounded off above it, so nothing reaches the converter's hard clip. At
+//! the guitar level the trims are measured at, the loudest board with every
+//! knob fully right peaks 12 dB under it (`tests/board_levels.rs`).
+//!
+//! # The CPU rule
+//!
+//! The board never runs more than the pedal's CPU rule allows
+//! ([`cycle_table`](crate::cycle_table): the measured worst blocks of
+//! everything running, within [`CHAIN_FRACTION`] of a block). Any three
+//! pedals fit, with the delay's echoes ringing out beside them. Two things
+//! would not, and the board handles both ([`Board::load_cycles`]):
+//!
+//! - The plate and the habitat together. They never play together: when one
+//!   is picked, the other's tail fades out in a few tens of milliseconds
+//!   instead of ringing out, and the one picked comes in once it is gone.
+//! - Several flips at the same moment, each with a pedal fading out beside
+//!   the one coming in. A pedal coming in waits for room, under 0.2 s.
+//!
+//! A reverb stopped in mid-tail still holds that tail. Clearing it means
+//! zeroing its delay lines, about 100 KB, which is too slow for the audio
+//! callback, so the board hands the effect out to be reset elsewhere
+//! ([`Board::take_dirty`], [`Board::give_clean`]) and does not play it until
+//! it is back. On a host, [`Board::clean`] does both at once.
 
 use alloc::boxed::Box;
 
 use sonido_core::EffectWithParams;
+use sonido_core::math::soft_limit;
 use sonido_core::param::SmoothedParam;
 
 use crate::board_trims::TRIMS;
+use crate::cycle_table::{CHAIN_FRACTION, CYCLE_BUDGET_PER_BLOCK, chain_cycles};
 
 /// The board's effects by registry ID, in signal order: the three dirt
-/// pedals, the three motion pedals, then the delay and the plate.
-pub const EFFECTS: [&str; 8] = [
+/// pedals, the three motion pedals, then the delay and the two reverbs.
+pub const EFFECTS: [&str; 9] = [
     "distortion",
     "bitcrusher",
     "wah",
@@ -56,11 +90,16 @@ pub const EFFECTS: [&str; 8] = [
     "tremolo",
     "delay",
     "plate_reverb",
+    "harmonic_habitat",
 ];
 
 /// Each effect's output level parameter, in [`EFFECTS`] order: where a
 /// position's measured trim goes.
-pub const OUTPUT_PARAMS: [u8; EFFECTS.len()] = [2, 4, 4, 8, 9, 6, 9, 7];
+pub const OUTPUT_PARAMS: [u8; EFFECTS.len()] = [2, 4, 4, 8, 9, 6, 9, 7, 10];
+
+/// Each effect's registry UID, in [`EFFECTS`] order: what the
+/// [`cycle_table`](crate::cycle_table) knows its cost by.
+pub const UIDS: [u16; EFFECTS.len()] = [1, 17, 14, 3, 5, 12, 6, 28, 36];
 
 const DISTORTION: usize = 0;
 const BITCRUSHER: usize = 1;
@@ -70,6 +109,7 @@ const PHASER: usize = 4;
 const TREMOLO: usize = 5;
 const DELAY: usize = 6;
 const PLATE: usize = 7;
+const HABITAT: usize = 8;
 
 /// How a [`Sweep`] moves between its points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +220,23 @@ const DELAY_PEDAL: Pedal = Pedal {
     fixed: &[],
 };
 
+/// The plate alone, with its length on the top knob: the position the
+/// habitat took. It is not on the panel. To have it back in the space
+/// column's bottom spot, with the habitat in the middle in place of the delay
+/// into the plate, put the two entries there in [`COLUMNS`] and regenerate
+/// the trims (`board_trims` example).
+pub const PLATE_ALONE: Position = Position {
+    name: "Plate reverb",
+    lower: "Mix",
+    upper: "Length",
+    pedals: &[Pedal {
+        effect: PLATE,
+        lower: &[lin(6, &[0.0, 35.0, 100.0])],
+        upper: &[lin(0, &[0.5, 2.0, 8.0])],
+        fixed: &[],
+    }],
+};
+
 /// The panel: `COLUMNS[column][toggle]`, columns left to right, toggle
 /// positions up, middle, down.
 pub const COLUMNS: [[Position; 3]; 3] = [
@@ -277,15 +334,26 @@ pub const COLUMNS: [[Position; 3]; 3] = [
                 },
             ],
         },
+        // A reverb whose tail can lean toward the notes played. With the
+        // top knob fully left it is a plain reverb as long as the plate in
+        // the middle position (decay 72 %: 1.9 s to fall 60 dB, measured the
+        // same way).
+        // Turning it up brings in six tuned peaks on the tail (a root, its
+        // fifth and their octaves) around a pitch the effect follows from
+        // the playing. At the effect's own default tracking (60 %) they lift
+        // a held note's fundamental by 1 dB at most, so tracking is held at
+        // 100 %, where it comes up 5 dB. The lift grows with the square of
+        // the harmonicity, so noon is 70 %: half the lift in decibels
+        // (`tests/board_levels.rs` prints these).
         Position {
-            name: "Plate reverb",
+            name: "Harmonic habitat",
             lower: "Mix",
-            upper: "Length",
+            upper: "Harmony",
             pedals: &[Pedal {
-                effect: PLATE,
-                lower: &[lin(6, &[0.0, 35.0, 100.0])],
-                upper: &[lin(0, &[0.5, 2.0, 8.0])],
-                fixed: &[],
+                effect: HABITAT,
+                lower: &[lin(9, &[0.0, 35.0, 100.0])],
+                upper: &[lin(4, &[0.0, 70.0, 100.0])],
+                fixed: &[(1, 72.0), (5, 100.0)],
             }],
         },
     ],
@@ -354,9 +422,19 @@ impl Panel {
 /// are split.
 const MAX_BLOCK: usize = 64;
 
-/// A pedal that is out and has made no sound for this long (seconds) stops
-/// running. Longer than the longest delay time, so a gap between two echoes
-/// never reads as silence.
+/// A toggle has to rest this long (seconds of audio) in a position before
+/// the board follows it there. Its lever reads as the middle position while
+/// it travels between up and down.
+pub const TOGGLE_SETTLE_S: f32 = 0.05;
+
+/// A dirt or motion pedal that has faded out runs on silence this long
+/// (seconds) before it stops, so that what its filters and delay lines hold
+/// has drained and it comes back clean. Twice the chorus's longest delay.
+const DRAIN_S: f32 = 0.1;
+
+/// A space pedal that is out and has made no sound for this long (seconds)
+/// stops running. Longer than the longest delay time, so a gap between two
+/// echoes never reads as silence.
 const IDLE_AFTER_S: f32 = 1.5;
 /// Below this (−100 dBFS) a tail is silence.
 const SILENCE: f32 = 1e-5;
@@ -370,18 +448,49 @@ const fn column_effects(column: usize) -> core::ops::Range<usize> {
     }
 }
 
+/// One of the board's effects.
+pub type BoardEffect = Box<dyn EffectWithParams + Send>;
+
+/// A toggle as the board follows it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Toggle {
+    /// The position last read.
+    read: u8,
+    /// Samples of audio since the reading last changed.
+    rested: u32,
+    /// The position the board plays (`None` before the first reading).
+    position: Option<usize>,
+}
+
 /// The three pedals, playing.
 pub struct Board {
-    effects: [Box<dyn EffectWithParams + Send>; EFFECTS.len()],
+    /// `None` while an effect is away being cleaned.
+    effects: [Option<BoardEffect>; EFFECTS.len()],
     /// Per effect: 1 while it is in the signal path, 0 while it is out,
     /// ramping between the two so that switching never clicks.
     gates: [SmoothedParam; EFFECTS.len()],
-    /// Per effect: it is processing (in the path, fading, or ringing out).
+    /// Per reverb: 1 while its tail may ring, ramping to 0 when the other
+    /// reverb is picked and the tail has to make room.
+    cuts: [SmoothedParam; EFFECTS.len()],
+    /// Per effect: it is processing (in the path, fading, draining or
+    /// ringing out).
     running: [bool; EFFECTS.len()],
-    /// Per effect: samples of silence since it went out.
-    quiet: [u32; EFFECTS.len()],
+    /// Per effect: it stopped while still holding sound, and has to be reset
+    /// before it plays again.
+    dirty: [bool; EFFECTS.len()],
+    /// Per effect, in samples: how long a dirt or motion pedal has drained,
+    /// or how long a space pedal has been silent.
+    spent: [u32; EFFECTS.len()],
+    /// Per effect: its cost in cycles per block by the CPU rule.
+    costs: [u32; EFFECTS.len()],
+    /// The most cycles per block the board may run.
+    limit: u32,
+    drain: u32,
     idle_after: u32,
-    motion_on: bool,
+    settle: u32,
+    toggles: [Toggle; 3],
+    /// Per column: its pedal is on.
+    on: [bool; 3],
     /// Per column: the toggle position and knob readings its pedals were
     /// last set from (`None`: set them at the next [`Board::set_panel`]).
     applied: [Option<(usize, f32, f32)>; 3],
@@ -394,20 +503,28 @@ impl Board {
     /// [`Board::set_panel`].
     pub fn new(
         sample_rate: f32,
-        mut make: impl FnMut(&'static str) -> Option<Box<dyn EffectWithParams + Send>>,
+        mut make: impl FnMut(&'static str) -> Option<BoardEffect>,
     ) -> Option<Self> {
-        let mut made: [Option<Box<dyn EffectWithParams + Send>>; EFFECTS.len()] =
+        let effects: [Option<BoardEffect>; EFFECTS.len()] =
             core::array::from_fn(|i| make(EFFECTS[i]));
-        if made.iter().any(Option::is_none) {
+        if effects.iter().any(Option::is_none) {
             return None;
         }
+        let samples = |seconds: f32| (seconds * sample_rate) as u32;
         Some(Self {
-            effects: core::array::from_fn(|i| made[i].take().unwrap()),
+            effects,
             gates: core::array::from_fn(|_| SmoothedParam::fast(0.0, sample_rate)),
+            cuts: core::array::from_fn(|_| SmoothedParam::fast(1.0, sample_rate)),
             running: [false; EFFECTS.len()],
-            quiet: [0; EFFECTS.len()],
-            idle_after: (IDLE_AFTER_S * sample_rate) as u32,
-            motion_on: false,
+            dirty: [false; EFFECTS.len()],
+            spent: [0; EFFECTS.len()],
+            costs: core::array::from_fn(|e| chain_cycles([UIDS[e]])),
+            limit: (CYCLE_BUDGET_PER_BLOCK as f32 * CHAIN_FRACTION) as u32,
+            drain: samples(DRAIN_S),
+            idle_after: samples(IDLE_AFTER_S),
+            settle: samples(TOGGLE_SETTLE_S),
+            toggles: [Toggle::default(); 3],
+            on: [false; 3],
             applied: [None; 3],
         })
     }
@@ -415,70 +532,146 @@ impl Board {
     /// Whether a column's pedal is on: the footswitch state for dirt and
     /// space, the lower knob for motion.
     pub fn is_on(&self, column: usize) -> bool {
-        column_effects(column).any(|e| self.gates[e].target() > 0.5)
+        self.on[column]
+    }
+
+    /// The toggle position a column plays: the last one its toggle rested
+    /// in.
+    pub fn position(&self, column: usize) -> usize {
+        self.toggles[column].position.unwrap_or(0)
+    }
+
+    /// What everything running costs by the CPU rule, in cycles per block.
+    /// Never more than [`CHAIN_FRACTION`] of the block budget.
+    pub fn load_cycles(&self) -> u32 {
+        (0..EFFECTS.len())
+            .filter(|&e| self.running[e])
+            .map(|e| self.costs[e])
+            .sum()
+    }
+
+    /// An effect that stopped while still holding sound, for resetting off
+    /// the audio path: call its `reset` and hand it back with
+    /// [`Board::give_clean`]. The board plays without it meanwhile.
+    pub fn take_dirty(&mut self) -> Option<(usize, BoardEffect)> {
+        let e = (0..EFFECTS.len()).find(|&e| self.dirty[e] && self.effects[e].is_some())?;
+        self.effects[e].take().map(|effect| (e, effect))
+    }
+
+    /// Hand back an effect from [`Board::take_dirty`], reset.
+    pub fn give_clean(&mut self, index: usize, effect: BoardEffect) {
+        if index < EFFECTS.len() {
+            self.effects[index] = Some(effect);
+            self.dirty[index] = false;
+        }
+    }
+
+    /// Reset whatever stopped while still holding sound, here and now. For a
+    /// host; on the pedal a reset is too slow for the audio callback.
+    pub fn clean(&mut self) {
+        while let Some((index, mut effect)) = self.take_dirty() {
+            effect.reset();
+            self.give_clean(index, effect);
+        }
+    }
+
+    /// Follow a toggle once it has rested in a position.
+    fn follow(&mut self, column: usize, read: u8) -> usize {
+        let read = read.min(2);
+        let toggle = &mut self.toggles[column];
+        if toggle.position.is_none() {
+            toggle.read = read;
+            toggle.position = Some(usize::from(read));
+        } else if read != toggle.read {
+            toggle.read = read;
+            toggle.rested = 0;
+        } else if toggle.rested >= self.settle {
+            toggle.position = Some(usize::from(read));
+        }
+        toggle.position.unwrap_or(usize::from(read))
+    }
+
+    /// Whether an effect that is out may come in now: it is here and clean,
+    /// and the CPU rule has room for it.
+    fn may_start(&self, e: usize) -> bool {
+        self.running[e]
+            || (self.effects[e].is_some()
+                && !self.dirty[e]
+                && self.load_cycles() + self.costs[e] <= self.limit)
     }
 
     /// Follow the panel: which pedal each column plays, whether it is on, and
     /// where its two knobs are. Call it at the control rate.
     pub fn set_panel(&mut self, panel: &Panel) {
+        let mut wanted = [false; EFFECTS.len()];
         for column in 0..COLUMNS.len() {
-            let position = usize::from(panel.toggles[column].min(2));
+            let position = self.follow(column, panel.toggles[column]);
             let (lower, upper) = (panel.lower[column], panel.upper[column]);
             let on = match column {
                 DIRT => panel.dirt_on,
                 MOTION => {
-                    let threshold = if self.motion_on {
+                    let threshold = if self.on[MOTION] {
                         MOTION_OFF
                     } else {
                         MOTION_ON
                     };
-                    self.motion_on = lower >= threshold;
-                    self.motion_on
+                    lower >= threshold
                 }
                 _ => panel.space_on,
             };
+            self.on[column] = on;
             let pedals = COLUMNS[column][position].pedals;
             let changed = self.applied[column] != Some((position, lower, upper));
             for e in column_effects(column) {
-                let pedal = pedals.iter().find(|p| p.effect == e).filter(|_| on);
-                let was_in = self.gates[e].target() > 0.5;
-                self.gates[e].set_target(if pedal.is_some() { 1.0 } else { 0.0 });
-                let Some(pedal) = pedal else {
+                let Some(pedal) = pedals.iter().find(|p| p.effect == e).filter(|_| on) else {
+                    self.gates[e].set_target(0.0);
                     continue;
                 };
-                if changed || !was_in {
-                    let effect = &mut self.effects[e];
-                    for &(param, value) in pedal.fixed {
-                        effect.effect_set_param(usize::from(param), value);
-                    }
-                    for (sweeps, knob) in [(pedal.lower, lower), (pedal.upper, upper)] {
-                        for sweep in sweeps {
-                            effect.effect_set_param(usize::from(sweep.param), sweep.at(knob));
-                        }
-                    }
-                    // The position's level trim goes on its last pedal; one
-                    // ahead of it plays at its own level, whatever trim it
-                    // was left with in another position.
-                    let last = pedals.last().is_some_and(|last| last.effect == e);
-                    let trim = if last {
-                        trim_db(column, position, lower, upper)
-                    } else {
-                        0.0
-                    };
-                    effect.effect_set_param(usize::from(OUTPUT_PARAMS[e]), trim);
+                wanted[e] = true;
+                let playing = self.gates[e].target() > 0.5;
+                if (playing && !changed) || (!playing && !self.may_start(e)) {
+                    continue;
                 }
-                if !self.running[e] {
-                    // Coming in from idle: a dirt or motion pedal starts
-                    // clean at its new settings instead of replaying what it
-                    // held when it went out. The delay and the plate idle
-                    // only once silent, and keep gliding to theirs.
-                    if e < DELAY {
-                        self.effects[e].reset();
+                let Some(effect) = self.effects[e].as_mut() else {
+                    continue;
+                };
+                for &(param, value) in pedal.fixed {
+                    effect.effect_set_param(usize::from(param), value);
+                }
+                for (sweeps, knob) in [(pedal.lower, lower), (pedal.upper, upper)] {
+                    for sweep in sweeps {
+                        effect.effect_set_param(usize::from(sweep.param), sweep.at(knob));
                     }
+                }
+                // The position's level trim goes on its last pedal; one ahead
+                // of it plays at its own level, whatever trim it was left
+                // with in another position.
+                let last = pedals.last().is_some_and(|last| last.effect == e);
+                let trim = if last {
+                    trim_db(column, position, lower, upper)
+                } else {
+                    0.0
+                };
+                effect.effect_set_param(usize::from(OUTPUT_PARAMS[e]), trim);
+                if !self.running[e] {
+                    // Coming in from rest: start at these settings instead
+                    // of gliding there from wherever the knobs were when it
+                    // went out.
+                    effect.snap_params();
+                    self.cuts[e].set_target(1.0);
+                    self.cuts[e].snap_to_target();
+                    self.spent[e] = 0;
                     self.running[e] = true;
                 }
+                self.gates[e].set_target(1.0);
             }
             self.applied[column] = on.then_some((position, lower, upper));
+        }
+        // The two reverbs never play together: the tail of the one that is
+        // out makes room for the one that is picked.
+        for (out, picked) in [(PLATE, HABITAT), (HABITAT, PLATE)] {
+            let cut = self.running[out] && !wanted[out] && wanted[picked];
+            self.cuts[out].set_target(if cut { 0.0 } else { 1.0 });
         }
     }
 
@@ -493,6 +686,9 @@ impl Board {
     fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
         let (left, right) = (&mut left[..n], &mut right[..n]);
+        for toggle in &mut self.toggles {
+            toggle.rested = toggle.rested.saturating_add(n as u32);
+        }
         let mut dry_l = [0.0f32; MAX_BLOCK];
         let mut dry_r = [0.0f32; MAX_BLOCK];
         let mut gain = [0.0f32; MAX_BLOCK];
@@ -500,44 +696,72 @@ impl Board {
             if !self.running[e] {
                 continue;
             }
+            let Some(effect) = self.effects[e].as_mut() else {
+                continue;
+            };
             let gate = &mut self.gates[e];
-            let effect = &mut self.effects[e];
-            dry_l[..n].copy_from_slice(left);
-            dry_r[..n].copy_from_slice(right);
-            for g in &mut gain[..n] {
-                *g = gate.advance();
-            }
+            // Out since before this block: nothing of it is heard.
             let out = gate.is_settled() && gate.target() < 0.5;
             if e < DELAY {
-                // Dirt and motion: crossfade the pedal's output with what
-                // went into it.
+                if out {
+                    // Dirt and motion, faded out: run on silence until what
+                    // the pedal holds has drained, then stop.
+                    dry_l[..n].fill(0.0);
+                    dry_r[..n].fill(0.0);
+                    effect.process_block_stereo_inplace(&mut dry_l[..n], &mut dry_r[..n]);
+                    self.spent[e] += n as u32;
+                    self.running[e] = self.spent[e] < self.drain;
+                    continue;
+                }
+                // In, or fading: crossfade the pedal's output with what went
+                // into it.
+                dry_l[..n].copy_from_slice(left);
+                dry_r[..n].copy_from_slice(right);
                 effect.process_block_stereo_inplace(left, right);
                 for i in 0..n {
-                    left[i] = dry_l[i] + (left[i] - dry_l[i]) * gain[i];
-                    right[i] = dry_r[i] + (right[i] - dry_r[i]) * gain[i];
+                    let g = gate.advance();
+                    left[i] = dry_l[i] + (left[i] - dry_l[i]) * g;
+                    right[i] = dry_r[i] + (right[i] - dry_r[i]) * g;
                 }
-                self.running[e] = !out;
+                self.spent[e] = 0;
             } else {
                 // Space: the gate is on the pedal's input, so a pedal going
                 // out keeps ringing while the guitar passes around it.
+                dry_l[..n].copy_from_slice(left);
+                dry_r[..n].copy_from_slice(right);
                 for i in 0..n {
+                    gain[i] = gate.advance();
                     left[i] *= gain[i];
                     right[i] *= gain[i];
                 }
                 effect.process_block_stereo_inplace(left, right);
+                let cut = &mut self.cuts[e];
                 let mut peak = 0.0f32;
                 for i in 0..n {
                     peak = peak.max(left[i].abs()).max(right[i].abs());
-                    left[i] += dry_l[i] * (1.0 - gain[i]);
-                    right[i] += dry_r[i] * (1.0 - gain[i]);
+                    // A tail making room fades; the guitar still passes.
+                    let c = cut.advance();
+                    let around = 1.0 - gain[i] * c;
+                    left[i] = left[i] * c + dry_l[i] * around;
+                    right[i] = right[i] * c + dry_r[i] * around;
                 }
-                if out && peak < SILENCE {
-                    self.quiet[e] += n as u32;
-                    self.running[e] = self.quiet[e] < self.idle_after;
+                if cut.is_settled() && cut.target() < 0.5 {
+                    // Faded out in mid-tail: it still holds that tail.
+                    self.running[e] = false;
+                    self.dirty[e] = true;
+                } else if out && peak < SILENCE {
+                    self.spent[e] += n as u32;
+                    self.running[e] = self.spent[e] < self.idle_after;
                 } else {
-                    self.quiet[e] = 0;
+                    self.spent[e] = 0;
                 }
             }
+        }
+        // Short of the converter's hard clip, whatever is on: untouched below
+        // −0.9 dBFS, rounded off above it.
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            *l = soft_limit(*l, 1.0);
+            *r = soft_limit(*r, 1.0);
         }
     }
 }
@@ -552,6 +776,8 @@ mod tests {
     use std::{format, vec, vec::Vec};
 
     const SR: f32 = 48_000.0;
+    /// The firmware's control tick: 10 ms of audio.
+    const TICK: usize = 480;
 
     fn board() -> Board {
         let registry = EffectRegistry::new();
@@ -560,11 +786,12 @@ mod tests {
 
     /// Every sweep and fixed value names a real parameter and stays inside
     /// its range, a stepped parameter has a stepped sweep, and no knob
-    /// reverses.
+    /// reverses. The plate alone, kept beside the panel, is held to the same.
     #[test]
     fn every_sweep_fits_its_parameter() {
         let registry = EffectRegistry::new();
-        for column in &COLUMNS {
+        let spare = [PLATE_ALONE];
+        for column in COLUMNS.iter().map(|c| &c[..]).chain([&spare[..]]) {
             for position in column {
                 for pedal in position.pedals {
                     let id = EFFECTS[pedal.effect];
@@ -655,28 +882,13 @@ mod tests {
         }
     }
 
-    /// The delay carries the trim when it plays alone and none ahead of the
-    /// plate, whichever position it was in before.
+    /// The cost table knows every effect by the UID listed for it.
     #[test]
-    fn only_a_positions_last_pedal_is_trimmed() {
-        let mut board = board();
-        let output = |board: &Board| board.effects[DELAY].effect_get_param(9);
-        let mut panel = Panel {
-            toggles: [0, 0, 0],
-            lower: [0.5, 0.0, 1.0],
-            upper: [0.5, 0.5, 0.0],
-            ..Panel::NOON
-        };
-        board.set_panel(&panel);
-        assert_eq!(output(&board), TRIMS[SPACE][0][4][0]);
-        assert_ne!(output(&board), 0.0, "this corner has a trim to carry");
-        panel.toggles[SPACE] = 1;
-        board.set_panel(&panel);
-        assert_eq!(output(&board), 0.0);
-        assert_eq!(
-            board.effects[PLATE].effect_get_param(7),
-            TRIMS[SPACE][1][4][0]
-        );
+    fn the_uids_are_the_registrys() {
+        for (e, id) in EFFECTS.iter().enumerate() {
+            assert_eq!(sonido_registry::effect_uid(id), Some(UIDS[e]), "{id}");
+            assert!(crate::cycle_table::effect_cycles(UIDS[e]).is_some(), "{id}");
+        }
     }
 
     /// Each position plays effects from its own column only, and every
@@ -717,6 +929,77 @@ mod tests {
             .collect()
     }
 
+    /// The board as the pedal runs it: the panel read every 10 ms, and
+    /// whatever stopped in mid-tail reset off the audio path, here at once.
+    /// `ticks` of `input`, which carries on where the last call stopped.
+    struct Pedal10ms {
+        board: Board,
+        input: Vec<f32>,
+        at: usize,
+        /// The most the CPU rule was asked for at any tick.
+        peak_load: u32,
+    }
+
+    impl Pedal10ms {
+        fn new(input: Vec<f32>) -> Self {
+            Self {
+                board: board(),
+                input,
+                at: 0,
+                peak_load: 0,
+            }
+        }
+
+        fn tick(&mut self, panel: &Panel) -> Vec<f32> {
+            self.board.set_panel(panel);
+            self.peak_load = self.peak_load.max(self.board.load_cycles());
+            let block: Vec<f32> = (0..TICK)
+                .map(|i| self.input[(self.at + i) % self.input.len()])
+                .collect();
+            self.at += TICK;
+            let out = play(&mut self.board, &block);
+            self.board.clean();
+            out
+        }
+
+        fn hold(&mut self, panel: &Panel, seconds: f32) -> Vec<f32> {
+            let mut out = Vec::new();
+            for _ in 0..(seconds * 100.0) as usize {
+                out.extend(self.tick(panel));
+            }
+            out
+        }
+    }
+
+    /// One second of a 220 Hz tone, which loops without a seam.
+    fn pedal() -> Pedal10ms {
+        Pedal10ms::new(tone(1.0))
+    }
+
+    /// The delay carries the trim when it plays alone and none ahead of the
+    /// plate, whichever position it was in before.
+    #[test]
+    fn only_a_positions_last_pedal_is_trimmed() {
+        let mut pedal = pedal();
+        let output = |board: &Board, e: usize| {
+            let effect = board.effects[e].as_ref().unwrap();
+            effect.effect_get_param(usize::from(OUTPUT_PARAMS[e]))
+        };
+        let mut panel = Panel {
+            toggles: [0, 0, 0],
+            lower: [0.5, 0.0, 1.0],
+            upper: [0.5, 0.5, 0.0],
+            ..Panel::NOON
+        };
+        pedal.hold(&panel, 0.1);
+        assert_eq!(output(&pedal.board, DELAY), TRIMS[SPACE][0][4][0]);
+        assert_ne!(output(&pedal.board, DELAY), 0.0, "this corner has a trim");
+        panel.toggles[SPACE] = 1;
+        pedal.hold(&panel, 0.2);
+        assert_eq!(output(&pedal.board, DELAY), 0.0);
+        assert_eq!(output(&pedal.board, PLATE), TRIMS[SPACE][1][4][0]);
+    }
+
     /// Both footswitches off and the motion knob fully left: the guitar
     /// passes through untouched.
     #[test]
@@ -731,6 +1014,7 @@ mod tests {
         let input = tone(0.5);
         assert_eq!(play(&mut board, &input), input);
         assert!(!board.is_on(DIRT) && !board.is_on(MOTION) && !board.is_on(SPACE));
+        assert_eq!(board.load_cycles(), 0);
     }
 
     /// The motion pedal switches on its lower knob, with a gap between on
@@ -754,29 +1038,59 @@ mod tests {
         assert!(!board.is_on(MOTION));
     }
 
+    /// A toggle reads as its middle position while the lever travels. The
+    /// board follows it only once it rests, so a flip from up to down never
+    /// plays the middle pedal.
+    #[test]
+    fn a_flip_through_the_middle_plays_nothing_there() {
+        let mut pedal = pedal();
+        let mut panel = Panel {
+            lower: [0.5, 0.0, 0.5],
+            space_on: false,
+            ..Panel::NOON
+        };
+        pedal.hold(&panel, 0.2);
+        assert!(pedal.board.running[DISTORTION]);
+        // 30 ms in the middle on the way down.
+        panel.toggles[DIRT] = 1;
+        for _ in 0..3 {
+            pedal.tick(&panel);
+            assert!(!pedal.board.running[BITCRUSHER]);
+            assert_eq!(pedal.board.position(DIRT), 0);
+        }
+        panel.toggles[DIRT] = 2;
+        for _ in 0..30 {
+            pedal.tick(&panel);
+            assert!(!pedal.board.running[BITCRUSHER]);
+        }
+        assert_eq!(pedal.board.position(DIRT), 2);
+        assert!(pedal.board.running[WAH] && !pedal.board.running[DISTORTION]);
+        // Resting in the middle is picking it.
+        panel.toggles[DIRT] = 1;
+        pedal.hold(&panel, 0.1);
+        assert!(pedal.board.running[BITCRUSHER]);
+    }
+
     /// Stomping a switch or flipping a toggle never steps the output: the
     /// largest sample-to-sample jump stays near what the signal itself does.
     #[test]
     fn switching_does_not_click() {
-        let mut board = board();
+        let mut pedal = pedal();
         let mut panel = Panel {
             lower: [0.5, 0.0, 0.5],
             dirt_on: false,
             space_on: false,
             ..Panel::NOON
         };
-        board.set_panel(&panel);
-        let input = tone(0.2);
-        let mut out = play(&mut board, &input);
-        for step in 0..12 {
+        let mut out = pedal.hold(&panel, 0.2);
+        for step in 0..16 {
             match step % 4 {
                 0 => panel.dirt_on = !panel.dirt_on,
                 1 => panel.toggles[0] = (panel.toggles[0] + 1) % 3,
                 2 => panel.space_on = !panel.space_on,
                 _ => panel.toggles[2] = (panel.toggles[2] + 1) % 3,
             }
-            board.set_panel(&panel);
-            out.extend(play(&mut board, &input));
+            out.extend(pedal.hold(&panel, 0.2));
         }
         // A 220 Hz sine at 0.1 moves 0.003 a sample; distortion squares it
         // up, so allow a clipped edge but nothing like a full-scale step.
@@ -806,48 +1120,215 @@ mod tests {
         let silence = vec![0.0f32; 4_800];
         let tail = play(&mut board, &silence);
         let peak = tail.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        assert!(peak > 1e-3, "the plate should ring on: peak {peak}");
-        assert!(board.running[PLATE]);
-        // A 2 s plate is long gone after 30 s.
+        assert!(peak > 1e-3, "the habitat should ring on: peak {peak}");
+        assert!(board.running[HABITAT]);
+        // A two-second reverb is long gone after 30 s.
         for _ in 0..300 {
             play(&mut board, &silence);
         }
-        assert!(!board.running[PLATE], "a silent plate should stop running");
+        assert!(
+            !board.running[HABITAT],
+            "a silent reverb should stop running"
+        );
+        assert!(!board.dirty[HABITAT], "it rang out: nothing to clean");
         // With the guitar playing and the space off, the output is the dry
         // guitar again.
         let input = tone(0.1);
         assert_eq!(play(&mut board, &input), input);
     }
 
-    /// The heaviest board fits the CPU rule with room: the dearest pedal of
-    /// each column, with the delay and the plate together.
+    /// The two reverbs never play together. Flipping from the delay into the
+    /// plate to the habitat, with the heaviest dirt and motion pedals on:
+    /// the plate's tail fades out, the habitat comes in when it is gone, the
+    /// delay's echoes ring on beside it, and the load stays inside the rule
+    /// at every step. The plate, stopped in mid-tail, is reset before it
+    /// plays again.
+    #[test]
+    fn the_reverbs_take_turns() {
+        let mut pedal = pedal();
+        let mut panel = Panel {
+            toggles: [0, 0, 1],
+            ..Panel::NOON
+        };
+        pedal.hold(&panel, 1.0);
+        let board = &pedal.board;
+        assert!(board.running[DISTORTION] && board.running[CHORUS]);
+        assert!(board.running[DELAY] && board.running[PLATE] && !board.running[HABITAT]);
+
+        panel.toggles[SPACE] = 2;
+        let (mut plate_gone, mut habitat_in) = (None, None);
+        for tick in 1..=40 {
+            pedal.tick(&panel);
+            let board = &pedal.board;
+            assert!(board.load_cycles() <= board.limit, "tick {tick}");
+            assert!(!(board.running[PLATE] && board.running[HABITAT]));
+            if !board.running[PLATE] {
+                plate_gone.get_or_insert(tick);
+            }
+            if board.running[HABITAT] {
+                habitat_in.get_or_insert(tick);
+            }
+        }
+        // Ticks are 10 ms: the toggle rests 50 ms, then the tail fades to
+        // nothing in about 60.
+        let (plate_gone, habitat_in) = (plate_gone.unwrap(), habitat_in.unwrap());
+        assert!(plate_gone <= 14, "the plate ran for {plate_gone} ticks");
+        assert!(
+            habitat_in <= plate_gone + 2,
+            "the habitat came in at tick {habitat_in}, the plate left at {plate_gone}"
+        );
+        assert!(pedal.board.running[DELAY], "the echoes ring on");
+        assert!(!pedal.board.dirty[PLATE], "the plate was reset");
+
+        // And back: the habitat's tail makes room for the plate.
+        panel.toggles[SPACE] = 1;
+        pedal.hold(&panel, 0.3);
+        let board = &pedal.board;
+        assert!(board.running[PLATE] && !board.running[HABITAT]);
+        assert!(pedal.peak_load <= board.limit);
+    }
+
+    /// A reverb stopped in mid-tail does not play until it has been reset,
+    /// and once reset it holds nothing of the old tail.
+    #[test]
+    fn a_cut_reverb_waits_to_be_cleaned() {
+        let mut board = board();
+        let mut panel = Panel {
+            toggles: [0, 0, 1],
+            lower: [0.5, 0.0, 0.5],
+            dirt_on: false,
+            ..Panel::NOON
+        };
+        let tick = |board: &mut Board, panel: &Panel| {
+            board.set_panel(panel);
+            play(board, &tone(0.01));
+        };
+        for _ in 0..100 {
+            tick(&mut board, &panel);
+        }
+        panel.toggles[SPACE] = 2;
+        for _ in 0..30 {
+            tick(&mut board, &panel);
+        }
+        assert!(board.dirty[PLATE] && !board.running[PLATE]);
+        assert!(board.running[HABITAT]);
+        // Back to the plate, which nobody has reset: it stays out.
+        panel.toggles[SPACE] = 1;
+        for _ in 0..30 {
+            tick(&mut board, &panel);
+        }
+        assert!(!board.running[PLATE], "a dirty plate must not play");
+        assert!(board.is_on(SPACE) && board.running[DELAY]);
+        // Away being reset, it is still out.
+        let (index, mut plate) = board.take_dirty().unwrap();
+        assert_eq!(index, PLATE);
+        assert!(board.take_dirty().is_some(), "the habitat was cut too");
+        tick(&mut board, &panel);
+        assert!(!board.running[PLATE]);
+        // Reset, it holds nothing.
+        plate.reset();
+        let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+        for _ in 0..100 {
+            plate.process_block_stereo_inplace(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|v| v.abs() < 1e-9));
+        }
+        board.give_clean(index, plate);
+        tick(&mut board, &panel);
+        assert!(board.running[PLATE]);
+    }
+
+    /// The board never runs more than the CPU rule allows, whatever is
+    /// flipped and stomped and however fast, with resets coming back late;
+    /// and left alone, it ends up playing exactly what the panel shows.
+    #[test]
+    fn the_load_never_passes_the_cpu_rule() {
+        let mut board = board();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        let block = tone(0.01);
+        let mut panel = Panel::NOON;
+        let mut away: Vec<(u32, usize, BoardEffect)> = Vec::new();
+        let (mut peak, mut heaviest) = (0u32, Panel::NOON);
+        for tick in 0..6_000u32 {
+            // Busy stretches of flips every few ticks, then a rest.
+            let busy = (tick / 200) % 2 == 0;
+            if busy && random(3) == 0 {
+                match random(6) {
+                    0 => panel.dirt_on = !panel.dirt_on,
+                    1 => panel.space_on = !panel.space_on,
+                    2 => panel.lower[MOTION] = if random(2) == 0 { 0.0 } else { 0.5 },
+                    3 => panel.toggles[DIRT] = random(3) as u8,
+                    4 => panel.toggles[MOTION] = random(3) as u8,
+                    _ => panel.toggles[SPACE] = random(3) as u8,
+                }
+            }
+            board.set_panel(&panel);
+            let load = board.load_cycles();
+            assert!(load <= board.limit, "tick {tick}: {load} cycles, {panel:?}");
+            if load > peak {
+                (peak, heaviest) = (load, panel);
+            }
+            play(&mut board, &block);
+            // Resets come back three ticks after they were handed out.
+            while let Some((index, mut effect)) = board.take_dirty() {
+                effect.reset();
+                away.push((tick + 3, index, effect));
+            }
+            while let Some(i) = away.iter().position(|(due, ..)| *due <= tick) {
+                let (_, index, effect) = away.swap_remove(i);
+                board.give_clean(index, effect);
+            }
+            // At the end of a rest the board plays what the panel shows.
+            if tick % 400 == 399 {
+                for column in 0..COLUMNS.len() {
+                    let position = &COLUMNS[column][usize::from(panel.toggles[column])];
+                    for e in column_effects(column) {
+                        let shown =
+                            board.is_on(column) && position.pedals.iter().any(|p| p.effect == e);
+                        let playing = board.running[e] && board.gates[e].target() > 0.5;
+                        assert_eq!(playing, shown, "tick {tick}: {} {panel:?}", EFFECTS[e]);
+                    }
+                }
+            }
+        }
+        // The flips reached the rule's edge: it was the rule that held.
+        let budget = CYCLE_BUDGET_PER_BLOCK as f32;
+        assert!(
+            peak as f32 > 0.7 * budget,
+            "heaviest moment {peak} cycles at {heaviest:?}"
+        );
+    }
+
+    /// Any three pedals fit the CPU rule with room, and so does the
+    /// heaviest board with the delay's echoes still ringing beside it.
     #[test]
     fn the_heaviest_board_fits_the_cpu_rule() {
-        use crate::cycle_table::{CHAIN_FRACTION, CYCLE_BUDGET_PER_BLOCK, chain_cycles};
-        let uid = |e: usize| sonido_registry::effect_uid(EFFECTS[e]).unwrap();
-        let dearest = |column: usize| {
-            column_effects(column)
-                .max_by_key(|&e| chain_cycles([uid(e)]))
-                .unwrap()
-        };
-        let playing = [dearest(DIRT), dearest(MOTION), DELAY, PLATE].map(uid);
         let budget = CYCLE_BUDGET_PER_BLOCK as f32;
-        let share = chain_cycles(playing) as f32 / budget;
-        assert!(share <= 0.6, "heaviest board uses {:.1}%", share * 100.0);
-        // While two pedals of every column crossfade at once.
-        let mut costs: Vec<u32> = Vec::new();
-        for column in 0..3 {
-            let mut c: Vec<u32> = column_effects(column)
-                .map(|e| chain_cycles([uid(e)]))
-                .collect();
-            c.sort_unstable();
-            costs.extend(c.iter().rev().take(2));
+        let mut heaviest = 0u32;
+        for dirt in 0..3 {
+            for motion in 0..3 {
+                for space in 0..3 {
+                    let mut board = board();
+                    board.set_panel(&Panel {
+                        toggles: [dirt, motion, space],
+                        ..Panel::NOON
+                    });
+                    heaviest = heaviest.max(board.load_cycles());
+                }
+            }
         }
-        let crossfading = costs.iter().sum::<u32>() as f32 / budget;
-        assert!(
-            crossfading <= CHAIN_FRACTION,
-            "crossfading uses {:.1}%",
-            crossfading * 100.0
+        assert_eq!(
+            heaviest,
+            chain_cycles([1, 3, 36]),
+            "distortion, chorus, habitat"
         );
+        assert!(heaviest as f32 <= 0.6 * budget);
+        let with_echoes = heaviest + chain_cycles([6]);
+        assert!(with_echoes as f32 <= 0.7 * budget);
     }
 }
