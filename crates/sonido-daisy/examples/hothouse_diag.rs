@@ -41,11 +41,19 @@
 //! # or: screen /dev/ttyACM0 115200
 //! ```
 //!
-//! One line every 2 seconds (only when terminal is connected / DTR asserted):
+//! Two lines every 2 seconds (only when terminal is connected / DTR asserted):
 //!
 //! ```text
 //! AUDIO in=-46.8dBFS rms=0.0045 peak=0.0078 | K1=0.50 K2=0.73 K3=0.00 K4=1.00 K5=0.50 K6=0.25 | FS1=OFF FS2=OFF T1=UP T2=MID T3=DN
+//! MOVED K1=0.0% K2=0.0% K3=0.0% K4=0.0% K5=0.0% K6=0.0%
 //! ```
+//!
+//! `MOVED` is how much of its travel each knob's reading covered in those 2
+//! seconds. A knob nobody touches reads 0.0%, because the control task holds
+//! a reading until it moves 0.15%; anything above that on a resting knob is
+//! noise from the pot or the ADC. A knob should also reach 0.00 fully left
+//! and 1.00 fully right. Turn K1 past noon to light LED 1 and watch whether
+//! another knob's reading shifts with it.
 //!
 //! # Hardware pin mapping (Cleveland Music Co. Hothouse / Electro-Smith Daisy Seed)
 //!
@@ -140,10 +148,10 @@ static CDC_STATE: StaticCell<State<'static>> = StaticCell::new();
 
 // ── report_task ───────────────────────────────────────────────────────────
 
-/// Reads measurement atomics + control buffer every 2 seconds and writes one line to USB serial.
+/// Reads measurement atomics + control buffer every 2 seconds and writes the report to USB serial.
 #[embassy_executor::task]
 async fn report_task(mut class: CdcAcmClass<'static, Driver<'static, peripherals::USB_OTG_FS>>) {
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 320];
 
     loop {
         // Block until host opens the serial port
@@ -152,7 +160,18 @@ async fn report_task(mut class: CdcAcmClass<'static, Driver<'static, peripherals
 
         // Inner loop: write one report every 2 seconds
         loop {
-            embassy_time::Timer::after_millis(2000).await;
+            // Sample the knobs at the control rate for the 2 seconds between
+            // reports, to see how far each reading moved.
+            let mut low = [1.0f32; 6];
+            let mut high = [0.0f32; 6];
+            for _ in 0..200 {
+                embassy_time::Timer::after_millis(10).await;
+                for i in 0..6 {
+                    let k = CONTROLS.read_knob(i);
+                    low[i] = low[i].min(k);
+                    high[i] = high[i].max(k);
+                }
+            }
 
             // ── Read audio measurements ──
             let rms_fp = RMS_FP.load(Ordering::Relaxed);
@@ -217,6 +236,14 @@ async fn report_task(mut class: CdcAcmClass<'static, Driver<'static, peripherals
                 toggle_str(t2),
                 toggle_str(t3),
             );
+
+            // Travel each knob covered since the last report, in tenths of a percent.
+            let _ = write!(w, "MOVED");
+            for i in 0..6 {
+                let moved = ((high[i] - low[i]) * 1000.0) as u32;
+                let _ = write!(w, " K{}={}.{}%", i + 1, moved / 10, moved % 10);
+            }
+            let _ = write!(w, "\r\n");
 
             let len = w.pos;
 
