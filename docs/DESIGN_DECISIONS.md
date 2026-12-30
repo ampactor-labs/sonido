@@ -1377,7 +1377,7 @@ Noon preset values for mix parameters were also changed from 100% (plugin insert
 
 The 2026-10-22 rule kept one promise, noon is the default on every knob, at the
 cost of another: on a knob whose default is an end of its range, half the travel
-did nothing. Ten of the jam's knobs were like that (distortion's dynamics, mix and
+did nothing. Eleven of the jam's knobs were like that (distortion's dynamics, mix and
 waveshape, the bitcrusher's mix and jitter, the filter's type, the ring modulator's
 depth and waveform, the chorus's voices and feedback, the delay's ping-pong), and
 the player's report was that the knobs' ranges were "not rock n' roll".
