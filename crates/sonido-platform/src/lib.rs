@@ -57,6 +57,8 @@
 
 extern crate alloc;
 
+pub mod board;
+pub mod board_trims;
 pub mod control_mapper;
 pub mod cycle_table;
 pub mod knob_mapping;
