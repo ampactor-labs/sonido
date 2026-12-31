@@ -1117,17 +1117,29 @@ sonido process drums.wav --effect glitch --param mode=0 --param rate=8 --param p
 
 ## harmonic_habitat
 
-Pitch-aware modal reverb: an FDN tail colored by a resonant bank tuned to the input's pitch.
+A reverb whose tail rings on the notes being played, chords included.
 
 **Signal flow** (`crates/sonido-effects/src/kernels/harmonic_habitat.rs`):
 
 ```text
 Input → Predelay L/R → mono sum ─┬→ 8-line FDN (Hadamard feedback, damping) → wet L/R
-                                 └→ Zero-crossing pitch tracker → harmonic center
-wet L/R → 6-band modal bank (center × Mode ratios) → M/S Width → Mix → Output → Soft Limit
+                                 └→ Note bank: 53 bands a semitone apart → up to 8 notes
+wet L/R → up to 8 tuned peaks, one on each note → level make-up → M/S Width → Mix → Output → Soft Limit
 ```
 
-The predelayed input is summed to mono and feeds an 8-line feedback delay network with Hadamard mixing, slowly modulated delay lengths, and a one-pole lowpass per line (cutoff 18 kHz at 0% damping down to 180 Hz at 100%). Room Size and Decay together set the feedback, capped at 0.985. A zero-crossing tracker estimates the input's fundamental (55 to 1200 Hz; 220 Hz before any input and whenever Tracking is 0). Six peaking filters per channel are tuned to that center times the selected Mode's ratios and color the wet signal. Coloration strength is Harmonicity × Tracking, scaled from 25% up to 100% by the tracker's confidence, so with Tracking at 0 the modal bank is bypassed and the effect is a plain FDN reverb.
+The predelayed input is summed to mono and feeds an 8-line feedback delay network with Hadamard mixing, slowly modulated delay lengths, and a one-pole lowpass per line (cutoff 18 kHz at 0% damping down to 180 Hz at 100%). Room Size and Decay together set the feedback, capped at 0.985.
+
+The same mono sum, averaged down to 6 kHz, feeds 53 complex one-pole resonators a semitone apart from C2 to E6, each 0.7 of a semitone wide (Q 25). Every 2.7 ms the bands are read:
+
+1. A band louder than both neighbours, over −50 dBFS and within 18 dB of the loudest band of late, is a partial. Its pitch is placed between the bands (the reciprocal of a one-pole band's power is a parabola around the partial), so a guitar tuned flat is followed where it is. A band that falls as fast as it rings is ringing down after its note has stopped, and names no note.
+2. An overtone that would name a new note (3, 5, 6 or 7 times a lower partial, with nothing an octave or two below it) is ranked 12 dB down, and a partial an octave or two above another 6 dB down: the notes come before their overtones and octaves.
+3. The eight strongest are the notes. One that already has a peak ranks 3 dB higher, and keeps its peak down to −72 dBFS as it dies away (for 3 seconds under −50 dBFS at most).
+
+Each note takes a peak: a band of the wet signal, 0.7 of a semitone wide (Q 24), added back onto it. The lift is `12 dB × Harmonicity × Tracking`. A new note has to be found for 11 ms before it takes a peak, the lift then rises with a 20 ms time constant, and the peak follows its note's pitch. When a note stops, its peak stays where it is and fades with the Memory time; a note found for less than 150 ms earns less of it. A new note takes a free peak, or has the faintest peak whose note has stopped faded out for it (8 ms time constant): a peak jumps to another note only while it lifts less than 0.25 dB.
+
+Three quarters of the level the peaks add, in decibels, are taken back from the whole tail. With 12 dB of lift on a strummed chord the played notes end 3 dB up, the rest of the tail 7 dB down, and the tail as a whole 3 dB up.
+
+With Harmonicity or Tracking at 0 the note bank and the peaks are off: the plain FDN reverb.
 
 **Parameters:**
 
@@ -1145,23 +1157,33 @@ The predelayed input is summed to mono and feeds an 8-line feedback delay networ
 | 9 | Mix | 0–100 | 50.0 | % | Linear | Standard |
 | 10 | Output | −6–+6 | 0.0 | dB | Linear | Fast |
 
-Mode labels and modal ratios: "Neutral" (1, 1.5, 2, 2.25, 3, 4), "Major" (1, 5/4, 3/2, 2, 5/2, 3), "Minor" (1, 6/5, 3/2, 2, 12/5, 3), "Open Fifth" (1, 1.5, 2, 3, 4, 6).
-
-- **Memory**: how slowly the harmonic center follows a new pitch (glide time constant from 35 ms at 0% to about 1.2 s at 100%).
+- **Harmonicity** and **Tracking**: together the lift on a followed note, `12 dB × Harmonicity × Tracking`: 3.2 dB at the defaults, 12 dB with both at 100%. Either at 0 is the plain reverb.
+- **Memory**: how long a peak stays on a note that has stopped (time constant from 35 ms at 0% to 1.2 s at 100%). It is what keeps a chord's tail ringing on the chord after the hand has moved.
+- **Mode**: where the spare peaks go when fewer than eight notes sound: the Mode's intervals above the lowest note, at half the lift. "Neutral" (1.5, 2, 2.25, 3, 4), "Major" (5/4, 3/2, 2, 5/2, 3), "Minor" (6/5, 3/2, 2, 12/5, 3), "Open Fifth" (1.5, 2, 3, 4, 6). A spare peak keeps a semitone and a half from a played note, and waits until the lowest note has been found for 150 ms. What it lifts is whatever the tail holds there: under a lone note in Open Fifth, the note's own third harmonic. A full chord leaves no spare peaks.
 - **Stereo Width**: M/S width of the wet signal. 0% = mono tail.
-- **Harmonicity at 0** takes the modal bank out of the path whatever Tracking is: the plain FDN reverb.
 
-**Measured** (Tracking 100%, Memory 65%; `cargo test -p sonido-effects --release --lib where_the_harmonic_center_lands -- --ignored --nocapture`). The tracker follows the rate of the waveform's upward zero crossings, so it finds one held note and not a chord's root:
+Until 2026-12-31 this effect followed one pitch with a zero-crossing counter and put six peaks at the Mode's ratios of it. The parameters, their ids, ranges and defaults are the same, so presets and rigs load as before, and sound different: Harmonicity and Tracking now set the lift alone (the old lift also grew with the tracker's confidence), Memory is how long peaks stay and no longer how slowly one center glides, and Mode only places spare peaks.
 
-| Input | Harmonic center over seconds 4 to 6 |
-|-------|-------------------------------------|
-| One held note at 82, 110, 220, 330, 440 or 659 Hz | The note, within 3 Hz; it takes two to three seconds to arrive |
-| One held note at 165 Hz | 232 to 254 Hz |
-| A strummed open E chord (82 to 330 Hz) | 372 to 408 Hz |
-| A single-note line, 330 to 659 Hz, a note every 0.23 s | 608 to 649 Hz |
-| Palm mutes on 82 and 123 Hz | 201 to 204 Hz |
+**Measured** on a simulated guitar (`cargo test -p sonido-effects --release --test habitat_follow -- --ignored --nocapture`): the same playing through the effect fully wet with Harmonicity and Tracking at 100% and with Harmonicity at 0%, the two tails compared note by note. "Out of the rest" is how far the played notes stand above everything else in the tail, against the plain reverb. Twelve chords are open E, Em, A, Am, D, Dm, G, C and barre F, F#m, Bm, Bb, each strummed once and left to ring.
 
-Hard clipping ahead of the effect changes none of these. With Harmonicity at 100% the modal bank lifts a held note's fundamental in the tail by about 1 dB at the default Tracking of 60%, and by 4.3 to 4.8 dB at Tracking 100% (`docs/EMBEDDED.md`, The Habitat's Harmony).
+| Playing, clean at −20 dBFS peaks | Played notes | Rest of the tail | Out of the rest | Before the rework |
+|---|---|---|---|---|
+| The 12 chords | +3.1 dB (+2.4 to +3.9) | −6.9 dB | 10.1 dB | −0.9 dB |
+| Em, C, G, D, a chord every 1.2 s | +3.1 dB (+0.2 to +5.5) | −6.6 dB | 9.7 dB | −1.1 dB |
+| A line E4 to E5, a note every 0.23 s | +3.3 dB | −3.7 dB | 7.0 dB | +0.2 dB |
+| Palm mutes on E2 and B2 | +4.4 dB | −1.2 dB | 5.6 dB | −0.6 dB |
+| One held E4 | +3.1 dB | −1.1 dB | 4.3 dB | +1.2 dB |
+
+The same figure for the 12 chords at −25 dBFS peaks (a weaker pickup): 10.2 dB. Through the pedalboard's distortion at noon: 9.6 dB at −20 dBFS and 10.2 dB at −25. Through its chorus at noon: 9.2 dB. The held E4 stands only 4.3 dB out because Open Fifth keeps the note's third harmonic level with the plain reverb's; a held A2 has nothing else within 25 dB of it.
+
+From the effect's own peaks (`where_the_peaks_sit`), clean at −20 dBFS: peaks on three of a chord's notes pass 6 dB of lift 99 ms after the strum on average (155 ms for the slowest of the 12), 123 ms after a chord change (171 ms), and a line's note has its peak 24 ms after it starts (84 ms). Of all the lift the peaks give over the 12 chords, 0.4% is on notes outside the chord. After a chord change 4.8% is on notes of the chord before, which is Memory at work.
+
+Where it follows less well:
+
+- **Palm mutes.** Short damped notes have no sharp pitch. 8.8% of the lift is on notes outside E and B clean (3 to 14% across the pickup strengths, the distortion and the chorus), and a wrong note next to a played one (D#3 under E3, A#2 under B2) comes up 1.3 to 5.7 dB, where the played notes come up 4.0 to 5.2 dB.
+- **A new note a semitone from a note of the chord before.** The B2 of G after C waits for the old C3 to ring down in the bank: it is 0.2 dB up over the 0.9 s measured, where the chord's other notes are 3 dB up.
+- **Two notes a whole tone apart** pull each other's pitch reading: in the line, G4's peak sat 29 cents sharp while A4 sounded. At the peak's width that is 2 dB less lift on G4 (computed from the width, not measured).
+- **Mains hum alone** (60 Hz and seven harmonics) gets no peak up to −50 dBFS peak, clean or through the distortion at full drive (`hum_alone`). Louder hum would be followed like a note.
 
 **CLI:**
 

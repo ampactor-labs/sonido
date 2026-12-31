@@ -78,6 +78,7 @@ the larger suites are:
 | `crates/sonido-effects/tests/extreme_params.rs` | Min/max parameters and 8 kHz / 192 kHz sample rates |
 | `crates/sonido-effects/tests/param_contracts.rs` | Full parameter range reachable (within 1% of range), scale conventions, monotonic curves, macro exclusion only on mix and output |
 | `crates/sonido-effects/tests/level_contract.rs` | The [level contract](#level-reference): with the reference guitar (-20 dBFS peaks, integrated LUFS), every effect fully wet (or at its defaults, without a mix control) within ±0.5 dB of the dry loudness, and at 0/25/50/75% mix and its default mix within ±1.5 dB. Skips the looper and tuner. Fails when `calibration.rs` is stale |
+| `crates/sonido-effects/tests/habitat_follow.rs` | The harmonic habitat's tail on a simulated guitar: a strummed chord lifts its own notes over the rest of the tail, and the tail moves to the new chord after a change. The ignored tests print the before/after tables in `docs/EFFECTS_REFERENCE.md` (`-- --ignored --nocapture`, one at a time) |
 | `crates/sonido-effects/tests/reverb_decay.rs` | Plate (Decay 1/4/9 s) and spring (1/2.5/4.5 s) reverbs reach the RT60 their Decay names, within 25% (Schroeder energy-decay curve, T30 doubled); reverb, plate, spring and Harmonic Habitat fully wet within ±1.5 dB of the dry loudness |
 | `crates/sonido-effects/tests/default_parity.rs` | `XxxParams::default()` equals every descriptor default, for every kernel |
 | `crates/sonido-effects/tests/properties.rs` | Property-based (proptest) checks over all effects |

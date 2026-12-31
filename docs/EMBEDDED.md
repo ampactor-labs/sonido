@@ -64,7 +64,7 @@ adapter, the form the pedal plays), measured on the host.
 
 The heaviest of the other effects a rig can hold: looper 23,040,312 (60 s
 stereo), time_stretch 1,049,032, texture 524,912, glitch 524,608, reverb 118,276
-(the hall), spring_reverb 114,780, harmonic_habitat 100,208.
+(the hall), spring_reverb 114,780, harmonic_habitat 102,840.
 
 The jam runs up to 3 effects at once; its heaviest combination is
 delay + plate_reverb + chorus = 906,324 bytes (~0.9 MB). That exceeds the AXI SRAM
@@ -1432,7 +1432,7 @@ saved sounds, no modes, no knob waiting to be caught.
 |--------|-----------|---------------|-------------|------------|----------|
 | Left, dirt (T1, K4, K1) | Distortion | Bitcrusher | Auto-wah | Drive, crush or sensitivity | Tone, downsample or wah frequency |
 | Middle, motion (T2, K5, K2) | Chorus | Phaser | Tremolo | Amount (fully left: off) | Speed |
-| Right, space (T3, K6, K3) | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail leans to the notes |
+| Right, space (T3, K6, K3) | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail rings on the notes played |
 
 | Control | Does |
 |---------|------|
@@ -1492,7 +1492,7 @@ Fully left · noon · fully right. A knob may move more than one parameter.
 | Tremolo | Depth 0 · 50 · 100% | Rate 1.5 · 5 · 12 Hz | Sine |
 | Delay | Mix 0 · 35 · 70% | Time 40 · 380 · 1000 ms with feedback 10 · 35 · 55% | Tone 6 kHz |
 | Delay into plate | Delay mix 0 · 35 · 70% with plate mix 0 · 25 · 50% | As the delay | Plate decay 2 s |
-| Harmonic habitat | Mix 0 · 35 · 100% | Harmonicity 0 · 70 · 100% | Decay 72%, tracking 100%, Open Fifth |
+| Harmonic habitat | Mix 0 · 35 · 100% | Harmonicity 0 · 50 · 100% (0 · 6 · 12 dB of lift) | Decay 72%, tracking 100%, Open Fifth |
 
 The plate alone, with its length (0.5 · 2 · 8 s) on the top knob, was the space
 column's bottom position before the habitat. It is kept beside the table as
@@ -1525,13 +1525,13 @@ Why these ends:
   plate in the middle position: 1.9 s to fall 60 dB, both measured the same way
   (an EMT 140's reverb time runs from 0.5 to 5.5 s). The space column has no knob
   for a reverb's length.
-- **The top knob brings in the habitat's tuned peaks**: six peaks on the tail, at
-  a root, its fifth and their octaves, around a pitch the effect follows from the
-  playing. Tracking is held at 100%. At the effect's own default of 60% the peaks
-  lift a held note's fundamental by 1 dB at most; at 100% by 4.3 to 4.8 dB with
-  the knob fully right. The lift grows with the square of the harmonicity, so noon
-  is 70%: 2.1 to 2.4 dB. [What it follows](#the-habitats-harmony) is measured
-  below.
+- **The top knob brings in the habitat's tuned peaks**: up to eight peaks on the
+  tail, one on each note the effect finds in the playing, chords included. The
+  lift is 12 dB times harmonicity times tracking, so tracking is held at 100% and
+  the knob is the harmonicity: 6 dB of lift at noon, 12 dB fully right. The effect
+  takes three quarters of the added level back, so fully right the played notes
+  come up 3 dB and the rest of the tail goes down 7.
+  [What it follows](#the-habitats-harmony) is measured below.
 
 The tremolo's range (1.5 to 12 Hz) was chosen without a published figure to hold it
 against.
@@ -1555,7 +1555,7 @@ level contract's −20 dBFS peaks, in the steady state). `board_trims::TRIMS` is
 measured correction on each position's output parameter at 5 × 5 settings of its
 two knobs, interpolated between them. Before the trims the distortion's loudness
 ran from 4.3 dB under the dry guitar to 4.6 dB over it across its two knobs, the
-habitat's fully wet tail sat 3.3 to 3.9 dB under it, and the tremolo came on 2 dB
+habitat's fully wet tail sat 2.0 to 4.7 dB under it, and the tremolo came on 2 dB
 loud at the first touch of its knob.
 
 Regenerate the trims after changing a sweep in `COLUMNS` or the sound of one of
@@ -1584,7 +1584,7 @@ Measured 2026-12-30, on the host (nobody has measured the pedal's own output):
 | Tremolo | 0.5 dB |
 | Delay | 0.7 dB |
 | Delay into plate | 0.6 dB |
-| Harmonic habitat | 0.4 dB |
+| Harmonic habitat | 0.5 dB |
 
 The dirt and motion positions are fitted on the strummed chord, the space positions
 on the mean of the strum, a single-note line and palm mutes
@@ -1607,19 +1607,18 @@ echoes. What the trims cannot hold, with both knobs at noon:
 - **The auto-wah is a resonant peak.** Single notes near its frequency come out 2 to
   7.5 dB louder than dry; a strummed chord does not.
 - **The phaser lifts palm-muted low strings 3 dB.**
-- **The habitat swells on a held note.** Fully wet with its harmony knob fully
-  right, one held note's tail is 3.0 to 4.6 dB louder than with the knob fully
-  left. The trims are fitted on the strum, the line and the mutes, where the knob
-  moves the tail's loudness by 0.6 dB at most.
+- **The habitat holds its loudness as the harmony comes up.** Fully wet, the
+  output with the harmony knob fully right is within 0.5 dB of the knob fully
+  left on a held note, the line, the strum and the mutes: the knob changes which
+  notes the tail is made of, and the trims take up the 3 dB the tail gains.
 
 Headroom: `Board::process` ends in a soft limiter, untouched below −0.9 dBFS and
 rounded off above it, so nothing reaches the converter's clip at 0 dBFS. At the
 nominal level, with every knob of every one of the 27 boards fully right, the
-highest output peak is −12.0 dBFS (distortion, tremolo and habitat, on single
-notes). With a guitar at −8 dBFS and every knob at noon it is −1.0 dBFS (auto-wah,
-tremolo, delay into plate), still under the limiter. With every knob fully right
-the loudest board (auto-wah, phaser and habitat, on single notes) reaches into the
-limiter and comes out at −0.8 dBFS.
+highest output peak is −12.9 dBFS (auto-wah, tremolo and delay into plate, on
+single notes). With a guitar at −8 dBFS and every knob at noon it is −1.0 dBFS
+(the same board), still under the limiter. With every knob fully right that
+board reaches into the limiter and comes out at −0.9 dBFS.
 
 Hiss: the distortion's gain on noise at −80 dBFS with no guitar playing is −2.6 dB
 with the drive fully left, −0.5 dB at noon and +4.8 dB fully right (the kernel
@@ -1628,43 +1627,52 @@ at every crush setting, and with it the tail of a decaying note.
 
 ### The Habitat's Harmony
 
-What the harmony knob does to the tail, fully wet, against the knob fully left
-(`report`, through the board):
+The effect listens to the guitar through 53 narrow filters a semitone apart, C2
+to E6, and puts a tuned peak on the tail at each note it finds, up to eight at
+once. `docs/EFFECTS_REFERENCE.md` (harmonic_habitat) has the method. What the
+knob fully right does, measured on the effect as the board sets it, fully wet,
+against the knob fully left (`cargo test -p sonido-effects --release --test
+habitat_follow -- --ignored --nocapture`). The guitar is simulated; "out of the
+rest" is how far the played notes stand above everything else in the tail.
 
-| What is played | Noon | Fully right |
-|----------------|-----:|------------:|
-| One held note at 110 Hz: its fundamental / the tail's loudness | +2.1 / +2.1 dB | +4.3 / +4.2 dB |
-| One held note at 220 Hz | +2.3 / +1.5 dB | +4.6 / +3.0 dB |
-| One held note at 440 Hz | +2.4 / +2.4 dB | +4.8 / +4.6 dB |
-| A single-note line, E4 to E5: the tail's loudness | +0.3 dB | +0.6 dB |
-| A strummed open E chord | −0.3 dB | −0.4 dB |
-| Palm mutes on E2 and B2 | −0.1 dB | −0.1 dB |
+| What is played | Played notes | Rest of the tail | Out of the rest | The tracker before |
+|----------------|-------------:|-----------------:|----------------:|-------------------:|
+| 12 chords, open and barre, major and minor, clean at −20 dBFS peaks | +3.1 dB | −6.9 dB | 10.1 dB | −0.9 dB |
+| The same at −25 dBFS peaks (a weaker pickup) | +3.1 dB | −7.1 dB | 10.2 dB | −0.9 dB |
+| The same through the distortion at noon, −20 / −25 dBFS | +3.1 dB | −6.4 / −7.1 dB | 9.6 / 10.2 dB | −1.3 / −1.1 dB |
+| The same through the chorus at noon | +2.9 dB | −6.3 dB | 9.2 dB | −0.7 dB |
+| Em, C, G, D, a chord every 1.2 s, clean | +3.1 dB | −6.6 dB | 9.7 dB | −1.1 dB |
+| A line E4 to E5, a note every 0.23 s, clean | +3.3 dB | −3.7 dB | 7.0 dB | +0.2 dB |
+| Palm mutes on E2 and B2, clean | +4.4 dB | −1.2 dB | 5.6 dB | −0.6 dB |
 
-The pitch the peaks are tuned around is the rate of the waveform's upward zero
-crossings, smoothed over about a second (the kernel's default memory, 65%). Where
-it lands (`cargo test -p sonido-effects --release --lib
-where_the_harmonic_center_lands -- --ignored --nocapture`):
+The lowest any single note of the 12 chords comes up is +2.4 dB clean at −20
+dBFS, +1.8 at −25, +1.2 and +2.5 through the distortion, and +0.4 through the
+chorus.
 
-| What is played | Where the center is after 1, 2 and 3 s | Over seconds 4 to 6 |
-|----------------|----------------------------------------|---------------------|
-| One held note at 82 Hz | 132, 97, 86 Hz | 82 to 83 Hz |
-| 110 Hz | 148, 121, 113 Hz | 110 to 111 Hz |
-| 165 Hz | 262, 251, 237 Hz | 232 to 254 Hz |
-| 220 Hz (where the center rests) | 220, 220, 220 Hz | 220 Hz |
-| 330 Hz | 295, 320, 327 Hz | 329 to 330 Hz |
-| 440 Hz | 371, 420, 434 Hz | 438 to 440 Hz |
-| 659 Hz | 525, 620, 649 Hz | 657 to 660 Hz |
-| A strummed open E chord (strings at 82 to 330 Hz) | 329, 367, 377 Hz | 372 to 408 Hz |
-| A single-note line, 330 to 659 Hz, a note every 0.23 s | 453, 596, 607 Hz | 608 to 649 Hz |
-| Palm mutes on 82 and 123 Hz | 212, 206, 203 Hz | 201 to 204 Hz |
+How soon, from the effect's own peaks (`where_the_peaks_sit`), clean at −20
+dBFS: peaks on three of a chord's notes pass 6 dB of lift 99 ms after the strum
+on average and 155 ms for the slowest of the 12 chords; 123 ms after a chord
+change (171 ms for the slowest); a line's note has its peak after 24 ms (84 ms).
+At −25 dBFS and through the distortion the chords take 93 to 94 ms (122 to 130
+ms), through the chorus 110 ms (188 ms).
 
-So the knob does the most for one held note: after two to three seconds the peaks
-sit on the note's own harmonics and its tail swells. Six of the seven held notes
-were found; E3 at 165 Hz was not. A chord lands on a pitch that is none of its
-notes, a moving line on a pitch near the top of its range, and there the peaks
-color the tail beside what is played and its loudness moves by half a decibel.
-Hard clipping ahead of the habitat, which is what the distortion does, changes
-none of these figures: it keeps the zero crossings.
+How often a peak sits on a note that is not being played: over the 12 chords,
+0.2 to 0.5% of all the lift given. After a chord change 5 to 10% is on notes of
+the chord before, fading with the effect's memory (65%: a 0.8 s time constant).
+In the line 75% is on the line's earlier notes for the same reason, and none on
+a note that was never played. Under a lone held note a third of the lift is on
+the Mode's intervals (Open Fifth: the fifth and the octaves above the note).
+
+Where it follows less well: palm mutes (3 to 14% of the lift on notes outside E
+and B, and a wrong note a semitone under a played one comes up as much as the
+played notes), and a new note a semitone from a note of the chord before, which
+takes up to half a second (the B2 of G after C). Mains hum alone, 60 Hz and
+seven harmonics at up to −50 dBFS peak, got no peak, clean or through the
+distortion at full drive.
+
+Through the board the output's loudness stays where it was (`report`): with the
+knob fully right it is within 0.5 dB of the knob fully left on a held note, the
+line, the strum and the mutes.
 
 ### CPU and Size
 
@@ -1710,7 +1718,7 @@ resets it in thread mode, where the audio callback simply interrupts it, and the
 board takes it back (`Board::give_clean`). Meanwhile it plays without that reverb,
 and a reverb that is not back yet does not come in.
 
-The image is 396,320 of the 491,520 bytes the bootloader copies. On the pedal, the
+The image is 400,752 of the 491,520 bytes the bootloader copies. On the pedal, the
 load is in the defmt log once a second and in the USB `Status` reply, as for
 `sonido_pedal`.
 
@@ -1729,15 +1737,22 @@ the same way to go back; its saved state is untouched.
 ### Not Yet Checked on Hardware
 
 Everything in this section is built, linted and measured on the host. As of
-2026-12-30 nobody has flashed `pedalboard` or heard it. What only the pedal can
+2026-12-31 nobody has flashed `pedalboard` or heard it. What only the pedal can
 show:
 
 - Whether the ranges sound right, and whether a toggle flip or a stomp is silent.
-- The real CPU load. The habitat's figure in the cost table was measured on a
-  steady 220 Hz sine, which is where its pitch center rests, so its six filters
-  were never retuned. With a guitar the center moves, and every half hertz of
-  movement designs the six filters again: about once a block at the most, by the
-  center's smoothing. That cost is not in the table.
+- The real CPU load. The habitat's figure in the cost table (114,000 cycles) was
+  measured on the Seed before it followed chords, and `bench_kernels` has not
+  been run on the new one. Counted on a desktop under valgrind, on six-note
+  chords changing every 0.6 s, the new effect runs 52,600 x86-64 instructions a
+  block on average and 54,400 in its heaviest block, where the old one ran
+  72,100 in every block. Finding the notes is spread over four blocks, and a
+  peak's filter is designed again only when the peak moves, with two short
+  polynomials and one division. Instructions on a desktop are not cycles on the
+  Seed: the pedal has to say.
+- Whether the habitat's tail sounds like the chord. Every figure above is from a
+  simulated guitar: real strings drift in pitch after the pick, buzz and ring
+  in sympathy, and a single-coil hums.
 - How long a reverb's reset takes in thread mode, and so how soon after being cut
   a reverb can come back. Flipping between the two reverbs and straight back is
   the case to try.
