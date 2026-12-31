@@ -90,10 +90,10 @@ pub const GLITCH: Level = Level {
     mix_correlation: Some(0.725),
 };
 
-/// `harmonic_habitat`: +10.4 dB, fully wet.
+/// `harmonic_habitat`: +9.6 dB, fully wet.
 pub const HARMONIC_HABITAT: Level = Level {
-    trim: 3.3012,
-    mix_correlation: Some(-0.354),
+    trim: 3.0140,
+    mix_correlation: Some(-0.364),
 };
 
 /// `limiter`: +0.3 dB, at defaults.

@@ -244,18 +244,6 @@ fn held_note(freq: f32, peak: f32) -> Vec<f32> {
     out
 }
 
-/// How much of `freq` a signal holds (one Hann-windowed Fourier bin), dB.
-fn level_at(x: &[f32], freq: f32) -> f32 {
-    let (mut re, mut im) = (0.0f64, 0.0f64);
-    for (i, v) in x.iter().enumerate() {
-        let window = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / x.len() as f64).cos();
-        let phase = std::f64::consts::TAU * f64::from(freq) * i as f64 / f64::from(SR);
-        re += f64::from(*v) * window * phase.cos();
-        im += f64::from(*v) * window * phase.sin();
-    }
-    10.0 * ((re * re + im * im).max(1e-30)).log10() as f32
-}
-
 /// The most the CPU rule is asked for while everything on the panel is
 /// flipped and stomped at random, 10 ms apart at the fastest, with a reverb
 /// stopped in mid-tail reset three ticks later; and the panel at that moment.
@@ -455,32 +443,27 @@ fn report() {
         habitat_rt60(0.5),
         habitat_rt60(1.0)
     );
-    println!("\nHarmonic habitat, fully wet: what the harmony knob does to the tail, against");
-    println!("the knob fully left, dB (the note's fundamental / the whole tail's loudness):");
+    // Which notes the harmony knob brings out of the tail is measured on the
+    // effect itself (`sonido-effects/tests/habitat_follow.rs`). Here: the
+    // board holds the loudness while it does.
+    println!("\nHarmonic habitat, fully wet: the output's loudness with the harmony knob at");
+    println!("noon and fully right, against the knob fully left, dB:");
     let peak = amplitude(NOMINAL_PEAK_DBFS);
     let [strum, notes, mutes] = guitars(NOMINAL_PEAK_DBFS);
-    for (name, guitar, fundamental) in [
-        ("one held note, 110 Hz", held_note(110.0, peak), 110.0f32),
-        ("one held note, 220 Hz", held_note(220.0, peak), 220.0),
-        ("one held note, 440 Hz", held_note(440.0, peak), 440.0),
-        ("single-note line, E4 to E5", notes.1, 329.63),
-        ("strummed open E chord", strum.1, 82.41),
-        ("palm mutes, E2 and B2", mutes.1, 82.41),
+    for (name, guitar) in [
+        ("one held note, 110 Hz", held_note(110.0, peak)),
+        ("one held note, 440 Hz", held_note(440.0, peak)),
+        ("single-note line, E4 to E5", notes.1),
+        ("strummed open E chord", strum.1),
+        ("palm mutes, E2 and B2", mutes.1),
     ] {
         let tail = |harmony: f32| play(&solo(SPACE, 2, 1.0, harmony), &guitar).out;
-        let plain = tail(0.0);
-        let row: Vec<String> = [0.5f32, 1.0]
-            .iter()
-            .map(|&harmony| {
-                let out = tail(harmony);
-                format!(
-                    "{:+.1} / {:+.1}",
-                    level_at(&out, fundamental) - level_at(&plain, fundamental),
-                    loudness(&out) - loudness(&plain)
-                )
-            })
-            .collect();
-        println!("  {name:>28}: noon {}, right {}", row[0], row[1]);
+        let plain = loudness(&tail(0.0));
+        println!(
+            "  {name:>28}: noon {:+.1}, right {:+.1}",
+            loudness(&tail(0.5)) - plain,
+            loudness(&tail(1.0)) - plain
+        );
     }
 
     // ── The CPU rule ──

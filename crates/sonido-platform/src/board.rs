@@ -9,7 +9,7 @@
 //! |--------|-----------|---------------|-------------|------------|----------|
 //! | Left, dirt | Distortion | Bitcrusher | Auto-wah | Drive, crush or sensitivity | Tone, downsample or wah frequency |
 //! | Middle, motion | Chorus | Phaser | Tremolo | Amount (fully left: off) | Speed |
-//! | Right, space | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail leans to the notes |
+//! | Right, space | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail rings on the notes played |
 //!
 //! The left footswitch turns the dirt on and off and the right one the
 //! space; the LED over each is lit while its pedal is on. The motion pedal
@@ -334,17 +334,18 @@ pub const COLUMNS: [[Position; 3]; 3] = [
                 },
             ],
         },
-        // A reverb whose tail can lean toward the notes played. With the
-        // top knob fully left it is a plain reverb as long as the plate in
-        // the middle position (decay 72 %: 1.9 s to fall 60 dB, measured the
+        // A reverb whose tail rings on the notes being played. With the top
+        // knob fully left it is a plain reverb as long as the plate in the
+        // middle position (decay 72 %: 1.9 s to fall 60 dB, measured the
         // same way).
-        // Turning it up brings in six tuned peaks on the tail (a root, its
-        // fifth and their octaves) around a pitch the effect follows from
-        // the playing. At the effect's own default tracking (60 %) they lift
-        // a held note's fundamental by 1 dB at most, so tracking is held at
-        // 100 %, where it comes up 5 dB. The lift grows with the square of
-        // the harmonicity, so noon is 70 %: half the lift in decibels
-        // (`tests/board_levels.rs` prints these).
+        // Turning it up brings in up to eight tuned peaks on the tail, one
+        // on each note the effect finds in the playing, chords included.
+        // The lift is 12 dB times harmonicity times tracking, so tracking is
+        // held at 100 % and the knob is the harmonicity: noon is 6 dB, fully
+        // right 12 dB. The effect takes three quarters of the added level
+        // back, so the notes come up 3 dB and the rest of the tail goes
+        // down 9 (`sonido-effects/tests/habitat_follow.rs` prints what it
+        // does to chords, lines and palm mutes).
         Position {
             name: "Harmonic habitat",
             lower: "Mix",
@@ -352,7 +353,7 @@ pub const COLUMNS: [[Position; 3]; 3] = [
             pedals: &[Pedal {
                 effect: HABITAT,
                 lower: &[lin(9, &[0.0, 35.0, 100.0])],
-                upper: &[lin(4, &[0.0, 70.0, 100.0])],
+                upper: &[lin(4, &[0.0, 50.0, 100.0])],
                 fixed: &[(1, 72.0), (5, 100.0)],
             }],
         },

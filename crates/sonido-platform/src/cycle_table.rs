@@ -33,6 +33,18 @@
 //! 80% limit should therefore peak near 93%.
 //!
 //! Re-run `bench_kernels` after changing a kernel and update [`EFFECT_CYCLES`].
+//!
+//! # Not re-measured: `harmonic_habitat`
+//!
+//! Its figure is from before its pitch tracker was replaced by the note bank
+//! (2026-12-31), and no Seed was at hand to run `bench_kernels` again. On a
+//! desktop, counted under valgrind in the rig path on six-note chords that
+//! change every 0.6 s, the new kernel runs 52,600 x86-64 instructions a
+//! block on average and 54,400 in its heaviest block, against 72,100 for the
+//! old one, whose blocks all cost the same: the three `expf` a sample and
+//! seven of the eight oscillator sines a sample it no longer computes
+//! outweigh the bank and the two extra peaks. Instructions are not Cortex-M7
+//! cycles, so the old figure stays until the Seed says otherwise.
 
 /// Audio-block cycle budget: 480 MHz × (32 samples / 48 kHz) ≈ 320 k cycles.
 pub const CYCLE_BUDGET_PER_BLOCK: u32 = 320_000;
@@ -86,7 +98,7 @@ pub const EFFECT_CYCLES: &[(u16, u32)] = &[
     (33, 46_000),  // time_stretch — worst 45,723
     (34, 16_000),  // transient_shaper — worst 15,608
     (35, 204_000), // tuner — worst 203,837
-    (36, 114_000), // harmonic_habitat — worst 113,621
+    (36, 114_000), // harmonic_habitat — worst 113,621, before its note bank (see above)
 ];
 
 /// `(effect_uid, sdram_bytes)` for all 36 effects: heap at 48 kHz as the registry builds them.
@@ -126,7 +138,7 @@ pub const EFFECT_SDRAM: &[(u16, u32)] = &[
     (33, 1_049_032),  // time_stretch
     (34, 248),        // transient_shaper
     (35, 33_112),     // tuner
-    (36, 100_208),    // harmonic_habitat
+    (36, 102_840),    // harmonic_habitat
 ];
 
 /// Worst-case cycles/block for an effect UID, or `None` if unmeasured.
