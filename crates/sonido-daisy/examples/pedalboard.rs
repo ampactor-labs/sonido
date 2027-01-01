@@ -8,15 +8,30 @@
 //! |--------|-----------|---------------|-------------|------------|----------|
 //! | Left, dirt (T1, K4, K1) | Distortion | Bitcrusher | Auto-wah | Drive, crush or sensitivity | Tone, downsample or wah frequency |
 //! | Middle, motion (T2, K5, K2) | Chorus | Phaser | Tremolo | Amount (fully left: off) | Speed |
-//! | Right, space (T3, K6, K3) | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail leans to the notes |
+//! | Right, space (T3, K6, K3) | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail rings on the notes played |
 //!
 //! | Control | Does |
 //! |---------|------|
 //! | Left footswitch | Dirt on/off; LED 1 is lit while it is on |
 //! | Right footswitch | Space on/off; LED 2 is lit while it is on. Turned off, the echoes and the reverb ring out |
+//! | Both footswitches together | Motion on/off. While it sounds, both LEDs blink at its speed |
 //! | Both footswitches held at power-on | The USB bootloader (DFU), for a firmware update |
 //!
-//! The pedal powers on with both on. `sonido_platform::board` holds what
+//! A stomp on one footswitch waits 50 ms for the other one: inside that
+//! time the two are one stomp on both, which acts at once; otherwise the
+//! single stomp acts when the 50 ms are up. The motion pedal is also off
+//! whenever its lower knob is fully left, whatever its switch says.
+//!
+//! The LEDs while the motion pedal sounds: a lit one winks off and a dark
+//! one flashes on, both together, for 30 to 60 ms, one to three times a
+//! second in time with the speed knob (the sweep's rate, doubled or halved
+//! into that range). An LED whose pedal is on is lit nine tenths of the
+//! time and one whose pedal is off is dark nine tenths of the time, so each
+//! still shows its own pedal. Still LEDs mean the motion pedal is off.
+//! `sonido_platform::board_feet` holds the stomp and blink rules, where
+//! tests on a computer reach them.
+//!
+//! The pedal powers on with all three on. `sonido_platform::board` holds what
 //! every knob sets and plays it, keeps every position at the loudness of the
 //! dry guitar wherever its knobs are (`tests/board_levels.rs` measures it),
 //! and keeps what is running inside the CPU rule through every flip. This
@@ -83,6 +98,7 @@ use sonido_daisy::{
 use sonido_patch::link::{self, ErrorCode, FrameDecoder, Info, Reply, Request, Status};
 use sonido_patch::pedal::RigRef;
 use sonido_platform::board::{Board, BoardEffect, COLUMNS, DIRT, EFFECTS, MOTION, Panel, SPACE};
+use sonido_platform::board_feet::{Feet, Lights, Switched};
 use sonido_registry::{EffectRegistry, effect_uid};
 
 bind_interrupts!(struct Irqs {
@@ -98,11 +114,14 @@ static HEAP: Heap = Heap::empty();
 
 static CONTROLS: HothouseBuffer = HothouseBuffer::new();
 
+// Which pedals are on, for the load report and the USB status. The audio
+// callback keeps the switches themselves ([`Cb::switched`]).
 /// The dirt pedal is on (left footswitch).
 static DIRT_ON: AtomicBool = AtomicBool::new(true);
 /// The space pedal is on (right footswitch).
 static SPACE_ON: AtomicBool = AtomicBool::new(true);
-/// The motion pedal is on (its lower knob is up); for the load report.
+/// The motion pedal sounds: switched on (both footswitches together) and
+/// its lower knob up.
 static MOTION_ON: AtomicBool = AtomicBool::new(false);
 /// The toggle position each column plays, for the load report.
 static TOGGLES: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
@@ -145,17 +164,17 @@ unsafe fn UART4() {
     unsafe { AUDIO_EXECUTOR.on_interrupt() }
 }
 
-/// A footswitch has to be up this many control polls (30 ms) before its next
-/// press counts, so a bouncing contact stomps once.
-const RELEASE_POLLS: u8 = 3;
-
 /// Everything the audio callback keeps between blocks.
 struct Cb {
     left: [f32; BLOCK_SIZE],
     right: [f32; BLOCK_SIZE],
     poll: u16,
-    /// Per footswitch: control polls it has been up (saturating).
-    fs_up: [u8; 2],
+    /// The footswitches, read into stomps.
+    feet: Feet,
+    /// Which pedals the stomps have switched on.
+    switched: Switched,
+    /// What the two LEDs show.
+    lights: Lights,
 }
 
 // ── Main ────────────────────────────────────────────────────────────────────
@@ -204,7 +223,7 @@ async fn main(spawner: embassy_executor::Spawner) {
     // Every effect is built once, before the codec starts.
     let registry = EffectRegistry::new();
     let mut board = defmt::unwrap!(Board::new(SAMPLE_RATE, |id| registry.create(id, SAMPLE_RATE)));
-    board.set_panel(&read_panel());
+    board.set_panel(&read_panel(Switched::ALL_ON));
     unsafe {
         BOARD = Some(board);
         CB = Some(Cb {
@@ -212,7 +231,9 @@ async fn main(spawner: embassy_executor::Spawner) {
             right: [0.0; BLOCK_SIZE],
             poll: 0,
             // A footswitch held as the pedal starts is not a stomp.
-            fs_up: [0; 2],
+            feet: Feet::new(),
+            switched: Switched::ALL_ON,
+            lights: Lights::new(),
         });
     }
 
@@ -261,14 +282,16 @@ async fn main(spawner: embassy_executor::Spawner) {
     audio.spawn(audio_task(interface)).unwrap();
 }
 
-/// The panel as it stands: toggles, knobs and the two footswitch states.
-fn read_panel() -> Panel {
+/// The panel as it stands: toggles, knobs and what the footswitches have
+/// switched on.
+fn read_panel(switched: Switched) -> Panel {
     Panel {
         toggles: core::array::from_fn(|t| CONTROLS.read_toggle(t)),
         upper: core::array::from_fn(|k| CONTROLS.read_knob(k)),
         lower: core::array::from_fn(|k| CONTROLS.read_knob(3 + k)),
-        dirt_on: DIRT_ON.load(Ordering::Relaxed),
-        space_on: SPACE_ON.load(Ordering::Relaxed),
+        dirt_on: switched.dirt,
+        motion_on: switched.motion,
+        space_on: switched.space,
     }
 }
 
@@ -326,16 +349,12 @@ fn audio_block(input: &[u32], output: &mut [u32]) {
 
 /// The 100 Hz control tick: footswitches, then the panel, then the LEDs.
 fn control_tick(cb: &mut Cb, board: &mut Board) {
-    // A stomp acts as the switch goes down.
-    for (i, on) in [&DIRT_ON, &SPACE_ON].into_iter().enumerate() {
-        if CONTROLS.read_footswitch(i) {
-            if cb.fs_up[i] >= RELEASE_POLLS {
-                on.fetch_xor(true, Ordering::Relaxed);
-            }
-            cb.fs_up[i] = 0;
-        } else {
-            cb.fs_up[i] = cb.fs_up[i].saturating_add(1);
-        }
+    // Left is the dirt, right the space, both together the motion.
+    let stomp = cb
+        .feet
+        .tick(CONTROLS.read_footswitch(0), CONTROLS.read_footswitch(1));
+    if let Some(stomp) = stomp {
+        cb.switched.stomp(stomp);
     }
 
     // Reverbs reset by the cleaner come back before the panel is followed,
@@ -343,7 +362,7 @@ fn control_tick(cb: &mut Cb, board: &mut Board) {
     while let Ok((index, effect)) = CLEANED.try_receive() {
         board.give_clean(index, effect);
     }
-    board.set_panel(&read_panel());
+    board.set_panel(&read_panel(cb.switched));
     while let Some((index, effect)) = board.take_dirty() {
         // The channel holds every effect, so it is never full. If it ever
         // were, the effect goes back as it is: a stale tail, not a pedal
@@ -352,14 +371,23 @@ fn control_tick(cb: &mut Cb, board: &mut Board) {
             board.give_clean(index, effect);
         }
     }
+    DIRT_ON.store(board.is_on(DIRT), Ordering::Relaxed);
     MOTION_ON.store(board.is_on(MOTION), Ordering::Relaxed);
+    SPACE_ON.store(board.is_on(SPACE), Ordering::Relaxed);
     for (column, toggle) in TOGGLES.iter().enumerate() {
         toggle.store(board.position(column) as u8, Ordering::Relaxed);
     }
 
-    // Each LED shows the pedal over its footswitch.
-    CONTROLS.write_led(0, if board.is_on(DIRT) { 1.0 } else { 0.0 });
-    CONTROLS.write_led(1, if board.is_on(SPACE) { 1.0 } else { 0.0 });
+    // Each LED shows the pedal over its footswitch, and both blink while
+    // the motion pedal sounds.
+    let lit = cb.lights.tick(
+        board.is_on(DIRT),
+        board.is_on(SPACE),
+        board.motion_rate_hz(),
+    );
+    for (led, lit) in lit.into_iter().enumerate() {
+        CONTROLS.write_led(led, if lit { 1.0 } else { 0.0 });
+    }
 }
 
 // ── Cleaner ─────────────────────────────────────────────────────────────────

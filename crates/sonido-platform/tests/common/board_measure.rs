@@ -59,6 +59,7 @@ pub fn solo(column: usize, position: usize, lower: f32, upper: f32) -> Panel {
         upper: [0.5; 3],
         lower: [0.5, 0.0, 0.5],
         dirt_on: column == DIRT,
+        motion_on: true,
         space_on: column == SPACE,
     };
     panel.toggles[column] = position as u8;

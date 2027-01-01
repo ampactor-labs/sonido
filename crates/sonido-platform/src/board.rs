@@ -12,8 +12,11 @@
 //! | Right, space | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail rings on the notes played |
 //!
 //! The left footswitch turns the dirt on and off and the right one the
-//! space; the LED over each is lit while its pedal is on. The motion pedal
-//! has no switch: it is on whenever its lower knob is up.
+//! space; the LED over each is lit while its pedal is on. Both footswitches
+//! stomped together turn the motion pedal on and off, and while it sounds
+//! both LEDs blink at its speed ([`board_feet`](crate::board_feet)). With
+//! its lower knob fully left the motion pedal is off whatever its switch
+//! says.
 //!
 //! Everything here is the panel's meaning and nothing else: [`COLUMNS`] says
 //! what each toggle position is and where each knob takes each parameter, and
@@ -393,7 +396,8 @@ pub const MOTION_ON: f32 = 0.05;
 /// See [`MOTION_ON`].
 pub const MOTION_OFF: f32 = 0.03;
 
-/// The panel as read: toggles, knobs and the two footswitch states.
+/// The panel as read: toggles, knobs and what the footswitches have switched
+/// on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Panel {
     /// T1 T2 T3: 0 up, 1 middle, 2 down.
@@ -404,17 +408,21 @@ pub struct Panel {
     pub lower: [f32; 3],
     /// The dirt pedal is on (left footswitch).
     pub dirt_on: bool,
+    /// The motion pedal is switched on (both footswitches together). It
+    /// sounds while this is set and its lower knob is up.
+    pub motion_on: bool,
     /// The space pedal is on (right footswitch).
     pub space_on: bool,
 }
 
 impl Panel {
-    /// Every toggle up, every knob at noon, both footswitches on.
+    /// Every toggle up, every knob at noon, all three pedals on.
     pub const NOON: Self = Self {
         toggles: [0; 3],
         upper: [0.5; 3],
         lower: [0.5; 3],
         dirt_on: true,
+        motion_on: true,
         space_on: true,
     };
 }
@@ -531,9 +539,17 @@ impl Board {
     }
 
     /// Whether a column's pedal is on: the footswitch state for dirt and
-    /// space, the lower knob for motion.
+    /// space; for motion, its switch and its lower knob both.
     pub fn is_on(&self, column: usize) -> bool {
         self.on[column]
+    }
+
+    /// The rate the motion pedal sweeps at, in hertz, where its speed knob
+    /// stands. `None` while the motion pedal is off.
+    pub fn motion_rate_hz(&self) -> Option<f32> {
+        let (position, _, upper) = self.applied[MOTION]?;
+        let speed = COLUMNS[MOTION][position].pedals.last()?.upper.first()?;
+        Some(speed.at(upper))
     }
 
     /// The toggle position a column plays: the last one its toggle rested
@@ -616,7 +632,7 @@ impl Board {
                     } else {
                         MOTION_ON
                     };
-                    lower >= threshold
+                    panel.motion_on && lower >= threshold
                 }
                 _ => panel.space_on,
             };
@@ -1037,6 +1053,65 @@ mod tests {
         assert!(board.is_on(MOTION), "inside the gap, going down");
         board.set_panel(&at(0.02));
         assert!(!board.is_on(MOTION));
+    }
+
+    /// The motion pedal's switch (both footswitches together) is over its
+    /// knob: off is off wherever the knob is, and on leaves the knob's own
+    /// off at its left end.
+    #[test]
+    fn the_motion_switch_is_over_its_knob() {
+        let mut board = board();
+        let at = |motion_on: bool, lower: f32| Panel {
+            lower: [0.5, lower, 0.5],
+            motion_on,
+            ..Panel::NOON
+        };
+        board.set_panel(&at(true, 0.5));
+        assert!(board.is_on(MOTION));
+        board.set_panel(&at(false, 0.5));
+        assert!(!board.is_on(MOTION), "switched off with the knob up");
+        assert_eq!(board.motion_rate_hz(), None);
+        board.set_panel(&at(false, 1.0));
+        assert!(!board.is_on(MOTION));
+        board.set_panel(&at(true, 1.0));
+        assert!(board.is_on(MOTION), "switched back on");
+        board.set_panel(&at(true, 0.0));
+        assert!(!board.is_on(MOTION), "the knob's own off");
+        assert_eq!(board.motion_rate_hz(), None);
+    }
+
+    /// The rate the lights blink at is the rate the speed knob sets: each
+    /// motion pedal's top knob sweeps that effect's rate, in hertz, and the
+    /// board reports where it stands.
+    #[test]
+    fn the_motion_rate_is_what_the_speed_knob_sets() {
+        let registry = EffectRegistry::new();
+        let ends = [[0.15, 0.8, 4.0], [0.1, 0.45, 5.0], [1.5, 5.0, 12.0]];
+        for (position, ends) in ends.iter().enumerate() {
+            let pedal = COLUMNS[MOTION][position].pedals.last().unwrap();
+            let speed = pedal.upper.first().unwrap();
+            let effect = registry.create(EFFECTS[pedal.effect], SR).unwrap();
+            let info = effect.effect_param_info(usize::from(speed.param)).unwrap();
+            assert_eq!(info.unit, sonido_core::ParamUnit::Hertz, "{}", info.name);
+            let mut board = board();
+            for (knob, &hz) in [0.0, 0.5, 1.0].iter().zip(ends) {
+                let mut panel = Panel {
+                    toggles: [0, position as u8, 0],
+                    upper: [0.5, *knob, 0.5],
+                    ..Panel::NOON
+                };
+                // A toggle is followed once it has rested.
+                for _ in 0..8 {
+                    board.set_panel(&panel);
+                    play(&mut board, &vec![0.0; TICK]);
+                }
+                let got = board.motion_rate_hz().unwrap();
+                assert!((got - hz).abs() < 1e-3 * hz, "{position} {knob}: {got}");
+                panel.motion_on = false;
+                board.set_panel(&panel);
+                assert_eq!(board.motion_rate_hz(), None);
+            }
+        }
     }
 
     /// A toggle reads as its middle position while the lever travels. The

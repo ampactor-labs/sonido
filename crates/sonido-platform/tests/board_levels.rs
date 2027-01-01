@@ -129,8 +129,7 @@ fn no_board_clips() {
                         toggles: [dirt, motion, space],
                         upper: [knobs; 3],
                         lower: [knobs; 3],
-                        dirt_on: true,
-                        space_on: true,
+                        ..Panel::NOON
                     };
                     for (guitar, signal) in &guitars {
                         let peak = play(&panel, signal).peak_dbfs;
