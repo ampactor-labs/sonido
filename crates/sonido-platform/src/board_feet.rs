@@ -1,7 +1,7 @@
 //! The pedalboard's two footswitches and the two lights over them.
 //!
 //! The board has three pedals and two footswitches. The left switch is the
-//! dirt, the right one the space, and both stomped together are the motion
+//! dirt, the right one the space, and both pressed together are the motion
 //! pedal in the middle. [`Feet`] turns what the two switches read into
 //! stomps, [`Switched`] keeps which pedals the stomps have switched on, and
 //! [`Lights`] says what the two LEDs show. All count in control ticks: the
@@ -9,16 +9,25 @@
 //!
 //! # Stomps
 //!
-//! A stomp on one switch could be the first half of a stomp on both, so it
-//! waits [`STOMP_WINDOW_TICKS`] (50 ms) for the other switch. If the other
-//! goes down in that time, the two are one [`Stomp::Both`], which acts at
-//! once. If not, the single stomp acts when the window closes. A switch
-//! that is already held down does not make a stomp on the other one a
-//! stomp on both.
+//! A stomp acts when the foot comes off, and no timer decides anything:
 //!
-//! A switch has to be up [`RELEASE_TICKS`] (30 ms) before its next press
-//! counts, so a bouncing contact stomps once, and a switch held as the pedal
-//! powers on is not a stomp.
+//! - One switch pressed and let go is a stomp on that switch, at the tick it
+//!   is let go.
+//! - If both switches are down together at any point of a press, that press
+//!   is a stomp on both, [`Stomp::Both`], at the tick the second of them is
+//!   let go. It makes no difference which went down first, how far apart, or
+//!   which is let go first, and neither the dirt nor the space changes.
+//!
+//! A contact chatters as it closes and as it opens, so a switch's reading is
+//! believed only once it has kept its state [`BOUNCE_TICKS`] (30 ms): after a
+//! switch closes, an open reading within 30 ms is not a release, and after it
+//! opens, a closed reading within 30 ms is not a press. Nothing waits on
+//! that: a switch that has been down 30 ms is let go at the first tick it
+//! reads open. Only a press shorter than 30 ms counts when its 30 ms are
+//! up.
+//!
+//! A switch held as the pedal powers on is not a press, and letting it go is
+//! not a stomp.
 //!
 //! # Lights
 //!
@@ -40,11 +49,9 @@
 /// One control tick, in milliseconds.
 pub const TICK_MS: u32 = 10;
 
-/// How long a stomp on one footswitch waits for the other, in ticks.
-pub const STOMP_WINDOW_TICKS: u8 = 5;
-
-/// A footswitch has to be up this many ticks before its next press counts.
-pub const RELEASE_TICKS: u8 = 3;
+/// A footswitch has to have kept its state this many ticks before a reading
+/// the other way is believed: contact chatter is shorter.
+pub const BOUNCE_TICKS: u8 = 3;
 
 /// The shortest a light winks, in ticks. The task that drives the LEDs
 /// looks every 10 ms on a clock of its own, so a wink shows a tick shorter
@@ -72,14 +79,47 @@ pub enum Stomp {
     Both,
 }
 
+/// One footswitch with its contact chatter taken out.
+#[derive(Debug, Clone, Copy)]
+struct Switch {
+    /// It is down.
+    down: bool,
+    /// Ticks it has been in this state (saturating).
+    ticks: u8,
+    /// It has been seen up since power-on. Until then it is not a press.
+    live: bool,
+}
+
+impl Switch {
+    /// As the pedal powers on: taken for held, and ready to be read as up.
+    const fn new() -> Self {
+        Self {
+            down: true,
+            ticks: BOUNCE_TICKS,
+            live: false,
+        }
+    }
+
+    /// One reading. Returns whether the switch counts as pressed now.
+    fn read(&mut self, reads_down: bool) -> bool {
+        self.ticks = self.ticks.saturating_add(1);
+        if reads_down != self.down && self.ticks >= BOUNCE_TICKS {
+            self.down = reads_down;
+            self.ticks = 0;
+        }
+        self.live |= !self.down;
+        self.down && self.live
+    }
+}
+
 /// The two footswitches, read into stomps.
 #[derive(Debug, Clone, Copy)]
 pub struct Feet {
-    /// Per switch: ticks it has been up (saturating).
-    up: [u8; 2],
-    /// A press that waits for the other switch: which one it was, and how
-    /// many ticks it has waited.
-    waiting: Option<(usize, u8)>,
+    switches: [Switch; 2],
+    /// Per switch: it was pressed at the last tick.
+    down: [bool; 2],
+    /// Both switches have been down together in the press under way.
+    both: bool,
 }
 
 impl Default for Feet {
@@ -89,56 +129,39 @@ impl Default for Feet {
 }
 
 impl Feet {
-    /// Both switches count as down, so one held at power-on is not a stomp.
+    /// As the pedal powers on: a switch held now is not a press.
     pub const fn new() -> Self {
         Self {
-            up: [0; 2],
-            waiting: None,
+            switches: [Switch::new(); 2],
+            down: [false; 2],
+            both: false,
         }
     }
 
     /// One control tick: whether each switch reads down now. Returns the
     /// stomp that takes effect at this tick, if any.
     pub fn tick(&mut self, left_down: bool, right_down: bool) -> Option<Stomp> {
-        let mut pressed = [false; 2];
-        for (i, down) in [left_down, right_down].into_iter().enumerate() {
-            if down {
-                pressed[i] = self.up[i] >= RELEASE_TICKS;
-                self.up[i] = 0;
-            } else {
-                self.up[i] = self.up[i].saturating_add(1);
-            }
+        let was = self.down;
+        self.down = [
+            self.switches[0].read(left_down),
+            self.switches[1].read(right_down),
+        ];
+        if self.down == [true, true] {
+            self.both = true;
         }
-        let alone = |switch: usize| {
-            if switch == 0 {
-                Stomp::Left
-            } else {
-                Stomp::Right
+        let let_go = [was[0] && !self.down[0], was[1] && !self.down[1]];
+        if self.both {
+            // A press with both in it ends when neither is down.
+            if self.down == [false, false] {
+                self.both = false;
+                return Some(Stomp::Both);
             }
-        };
-        let Some((first, waited)) = self.waiting else {
-            return match pressed {
-                [true, true] => Some(Stomp::Both),
-                [true, false] | [false, true] => {
-                    self.waiting = Some((usize::from(pressed[1]), 0));
-                    None
-                }
-                [false, false] => None,
-            };
-        };
-        if pressed[1 - first] {
-            self.waiting = None;
-            Some(Stomp::Both)
-        } else if pressed[first] {
-            // The same switch again before the window closed: the first
-            // stomp stands and the second one waits in its place.
-            self.waiting = Some((first, 0));
-            Some(alone(first))
-        } else if waited + 1 >= STOMP_WINDOW_TICKS {
-            self.waiting = None;
-            Some(alone(first))
+            None
+        } else if let_go[0] {
+            Some(Stomp::Left)
+        } else if let_go[1] {
+            Some(Stomp::Right)
         } else {
-            self.waiting = Some((first, waited + 1));
             None
         }
     }
@@ -254,16 +277,16 @@ impl Lights {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::{format, vec::Vec};
 
     use super::*;
 
-    /// Run the switches through `ticks` control ticks. `down(tick)` says
-    /// whether each switch reads down. Returns every stomp with its tick.
+    /// Run the switches through `ticks` control ticks from power-on with
+    /// nothing held. `down(tick)` says whether each switch reads down.
+    /// Returns every stomp with its tick.
     fn stomps(ticks: usize, down: impl Fn(usize) -> (bool, bool)) -> Vec<(usize, Stomp)> {
         let mut feet = Feet::new();
-        // Up long enough for the first press to count.
-        for _ in 0..RELEASE_TICKS {
+        for _ in 0..10 {
             assert_eq!(feet.tick(false, false), None);
         }
         (0..ticks)
@@ -274,136 +297,176 @@ mod tests {
             .collect()
     }
 
-    const WINDOW: usize = STOMP_WINDOW_TICKS as usize;
-
     #[test]
-    fn left_alone_is_the_dirt_after_the_window() {
+    fn one_switch_acts_at_the_tick_it_is_let_go() {
+        // Down from tick 10, first read up at tick 40.
         let got = stomps(100, |t| ((10..40).contains(&t), false));
-        assert_eq!(got, [(10 + WINDOW, Stomp::Left)]);
-    }
-
-    #[test]
-    fn right_alone_is_the_space_after_the_window() {
+        assert_eq!(got, [(40, Stomp::Left)]);
         let got = stomps(100, |t| (false, (10..40).contains(&t)));
-        assert_eq!(got, [(10 + WINDOW, Stomp::Right)]);
+        assert_eq!(got, [(40, Stomp::Right)]);
     }
 
+    /// However long it is held, a switch does nothing until it is let go,
+    /// and then acts once.
     #[test]
-    fn a_tap_shorter_than_the_window_still_counts() {
-        let got = stomps(100, |t| (t == 10, false));
-        assert_eq!(got, [(10 + WINDOW, Stomp::Left)]);
-    }
-
-    /// Whichever switch lands first, and however far inside the window the
-    /// other follows, it is one stomp on both, at the tick the second lands.
-    #[test]
-    fn both_inside_the_window_are_the_motion() {
-        for gap in 0..=WINDOW {
-            let left_first = stomps(100, |t| {
-                ((10..40).contains(&t), (10 + gap..40).contains(&t))
-            });
-            assert_eq!(left_first, [(10 + gap, Stomp::Both)], "gap {gap}");
-            let right_first = stomps(100, |t| {
-                ((10 + gap..40).contains(&t), (10..40).contains(&t))
-            });
-            assert_eq!(right_first, [(10 + gap, Stomp::Both)], "gap {gap}");
+    fn a_long_hold_acts_once_when_let_go() {
+        for held in [5, 50, 500, 3000] {
+            let got = stomps(held + 50, |t| ((10..10 + held).contains(&t), false));
+            assert_eq!(got, [(10 + held, Stomp::Left)], "held {held} ticks");
         }
     }
 
+    /// Both down together at any point, in either order, overlapping by any
+    /// amount, let go in either order: one stomp on both, at the tick the
+    /// second is let go, and nothing for the dirt or the space. Not down
+    /// together: a stomp each, each at its own release.
     #[test]
-    fn one_tick_past_the_window_they_are_two_stomps() {
-        let gap = WINDOW + 1;
-        let got = stomps(100, |t| {
-            ((10..40).contains(&t), (10 + gap..40).contains(&t))
-        });
-        assert_eq!(
-            got,
-            [
-                (10 + WINDOW, Stomp::Left),
-                (10 + gap + WINDOW, Stomp::Right)
-            ]
-        );
-    }
-
-    /// A foot resting on one switch does not turn a stomp on the other into
-    /// a stomp on both.
-    #[test]
-    fn one_held_and_then_the_other_are_two_stomps() {
-        let got = stomps(200, |t| ((10..150).contains(&t), (60..80).contains(&t)));
-        assert_eq!(
-            got,
-            [(10 + WINDOW, Stomp::Left), (60 + WINDOW, Stomp::Right)]
-        );
-        let got = stomps(200, |t| ((60..80).contains(&t), (10..150).contains(&t)));
-        assert_eq!(
-            got,
-            [(10 + WINDOW, Stomp::Right), (60 + WINDOW, Stomp::Left)]
-        );
-    }
-
-    /// A contact that chatters as it closes and as it opens stomps once.
-    #[test]
-    fn a_bouncing_contact_stomps_once() {
-        // Down, up, down, up, then held; and the same on the way up.
-        let bouncy = |t: usize, from: usize| {
-            let t = t as isize - from as isize;
-            matches!(t, 0 | 2 | 4..=30 | 32 | 34)
-        };
-        let got = stomps(200, |t| (bouncy(t, 10), false));
-        assert_eq!(got, [(10 + WINDOW, Stomp::Left)]);
-        // Both switches bouncing, the right one 20 ms behind the left.
-        let got = stomps(200, |t| (bouncy(t, 10), bouncy(t, 12)));
-        assert_eq!(got, [(12, Stomp::Both)]);
-    }
-
-    #[test]
-    fn stomps_on_one_switch_a_tenth_of_a_second_apart_both_count() {
-        let got = stomps(100, |t| (matches!(t, 10..=12 | 20..=22), false));
-        assert_eq!(
-            got,
-            [(10 + WINDOW, Stomp::Left), (20 + WINDOW, Stomp::Left)]
-        );
-    }
-
-    /// Both switches held as the pedal powers on start the bootloader, not
-    /// a stomp; and once let go, the switches work.
-    #[test]
-    fn switches_held_at_power_on_are_not_a_stomp() {
-        let mut feet = Feet::new();
-        for _ in 0..200 {
-            assert_eq!(feet.tick(true, true), None);
-        }
-        for _ in 0..RELEASE_TICKS {
-            assert_eq!(feet.tick(false, false), None);
-        }
-        assert_eq!(feet.tick(true, true), Some(Stomp::Both));
-    }
-
-    /// Every pair of stomps, each switch pressed once, in any order and at
-    /// any distance: one stomp on both inside the window, otherwise one
-    /// stomp each, and never anything else.
-    #[test]
-    fn two_presses_are_one_stomp_on_both_or_one_each() {
-        for left_at in 10..40 {
-            for right_at in 10..40 {
-                for held in [1, 3, 30] {
-                    let got = stomps(120, |t| {
-                        (
-                            (left_at..left_at + held).contains(&t),
-                            (right_at..right_at + held).contains(&t),
-                        )
-                    });
-                    let kinds: Vec<Stomp> = got.iter().map(|&(_, stomp)| stomp).collect();
-                    if left_at.abs_diff(right_at) <= WINDOW {
-                        assert_eq!(kinds, [Stomp::Both], "{left_at} {right_at} {held}");
-                    } else if left_at < right_at {
-                        assert_eq!(kinds, [Stomp::Left, Stomp::Right]);
-                    } else {
-                        assert_eq!(kinds, [Stomp::Right, Stomp::Left]);
+    fn both_down_together_are_the_motion_when_both_are_let_go() {
+        let lengths = [4, 7, 20, 60];
+        for left_at in (10..70).step_by(3) {
+            for right_at in (10..70).step_by(3) {
+                for left_held in lengths {
+                    for right_held in lengths {
+                        let (left_up, right_up) = (left_at + left_held, right_at + right_held);
+                        let got = stomps(200, |t| {
+                            (
+                                (left_at..left_up).contains(&t),
+                                (right_at..right_up).contains(&t),
+                            )
+                        });
+                        let what =
+                            format!("left {left_at}..{left_up}, right {right_at}..{right_up}");
+                        if left_at < right_up && right_at < left_up {
+                            assert_eq!(got, [(left_up.max(right_up), Stomp::Both)], "{what}");
+                        } else if left_up <= right_at {
+                            assert_eq!(
+                                got,
+                                [(left_up, Stomp::Left), (right_up, Stomp::Right)],
+                                "{what}"
+                            );
+                        } else {
+                            assert_eq!(
+                                got,
+                                [(right_up, Stomp::Right), (left_up, Stomp::Left)],
+                                "{what}"
+                            );
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// One held, the other stomped, the first let go later: they were down
+    /// together, so it is the motion, when the last one comes up.
+    #[test]
+    fn one_held_and_then_the_other_is_a_stomp_on_both() {
+        let got = stomps(300, |t| ((10..200).contains(&t), (60..80).contains(&t)));
+        assert_eq!(got, [(200, Stomp::Both)]);
+        let got = stomps(300, |t| ((60..80).contains(&t), (10..200).contains(&t)));
+        assert_eq!(got, [(200, Stomp::Both)]);
+    }
+
+    /// One let go and pressed again while the other stays down is still the
+    /// same press: one stomp on both at the end.
+    #[test]
+    fn a_press_with_both_in_it_is_one_stomp_however_the_feet_shift() {
+        let got = stomps(300, |t| {
+            (
+                (10..40).contains(&t) || (60..90).contains(&t),
+                (20..120).contains(&t),
+            )
+        });
+        assert_eq!(got, [(120, Stomp::Both)]);
+    }
+
+    /// A contact that chatters as it closes and as it opens stomps once, at
+    /// the first tick it reads open after the press.
+    #[test]
+    fn a_bouncing_contact_stomps_once() {
+        // Closes at `from` with two ticks of chatter, opens at `from + 30`
+        // with two ticks of chatter.
+        let bouncy = |t: usize, from: usize| {
+            let t = t as isize - from as isize;
+            matches!(t, 0 | 2..=29 | 31)
+        };
+        let got = stomps(200, |t| (bouncy(t, 10), false));
+        assert_eq!(got, [(40, Stomp::Left)]);
+        let got = stomps(200, |t| (false, bouncy(t, 10)));
+        assert_eq!(got, [(40, Stomp::Right)]);
+        // Both bouncing, the right one 20 ms behind the left.
+        let got = stomps(200, |t| (bouncy(t, 10), bouncy(t, 12)));
+        assert_eq!(got, [(42, Stomp::Both)]);
+        // Every pattern of chatter in the 20 ms after closing and after
+        // opening: still one stomp, at the first open reading.
+        for closing in 0..4u8 {
+            for opening in 0..4u8 {
+                let got = stomps(200, |t| {
+                    let down = match t {
+                        10 => true,
+                        11 => closing & 1 != 0,
+                        12 => closing & 2 != 0,
+                        13..=39 => true,
+                        40 => false,
+                        41 => opening & 1 != 0,
+                        42 => opening & 2 != 0,
+                        _ => false,
+                    };
+                    (down, false)
+                });
+                assert_eq!(got, [(40, Stomp::Left)], "chatter {closing} {opening}");
+            }
+        }
+    }
+
+    /// A press shorter than the chatter time counts once, when the 30 ms
+    /// since it began are up.
+    #[test]
+    fn a_tap_shorter_than_the_bounce_time_still_counts_once() {
+        let bounce = usize::from(BOUNCE_TICKS);
+        for held in 1..bounce {
+            let got = stomps(100, |t| ((10..10 + held).contains(&t), false));
+            assert_eq!(got, [(10 + bounce, Stomp::Left)], "held {held} ticks");
+        }
+        // At the chatter time and beyond, the release is the first open
+        // reading, with nothing added.
+        for held in bounce..10 {
+            let got = stomps(100, |t| ((10..10 + held).contains(&t), false));
+            assert_eq!(got, [(10 + held, Stomp::Left)], "held {held} ticks");
+        }
+    }
+
+    #[test]
+    fn stomps_on_one_switch_one_after_the_other_each_count() {
+        let got = stomps(100, |t| (matches!(t, 10..=15 | 20..=25), false));
+        assert_eq!(got, [(16, Stomp::Left), (26, Stomp::Left)]);
+    }
+
+    /// Both switches held as the pedal powers on start the bootloader: they
+    /// are not a press, and letting them go is not a stomp. Once let go, the
+    /// switches work.
+    #[test]
+    fn switches_held_at_power_on_are_not_a_stomp() {
+        for (left, right) in [(true, true), (true, false), (false, true)] {
+            let mut feet = Feet::new();
+            for _ in 0..200 {
+                assert_eq!(feet.tick(left, right), None);
+            }
+            for _ in 0..10 {
+                assert_eq!(feet.tick(false, false), None, "letting go");
+            }
+            for _ in 0..10 {
+                assert_eq!(feet.tick(true, true), None);
+            }
+            assert_eq!(feet.tick(false, false), Some(Stomp::Both));
+        }
+        // One held since power-on does not turn a stomp on the other into a
+        // stomp on both: it was never pressed.
+        let mut feet = Feet::new();
+        let got: Vec<Stomp> = (0..100)
+            .filter_map(|t| feet.tick(true, (20..40).contains(&t)))
+            .collect();
+        assert_eq!(got, [Stomp::Right]);
     }
 
     #[test]

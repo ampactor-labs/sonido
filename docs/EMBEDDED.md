@@ -1484,19 +1484,25 @@ room in the CPU rule: see [CPU and Size](#cpu-and-size).
 ### Footswitches and Lights
 
 Three pedals share two footswitches: the left one is the dirt, the right one the
-space, and both stomped together are the motion pedal in the middle
+space, and both pressed together are the motion pedal in the middle
 (`sonido_platform::board_feet`; the firmware's control tick runs it every 10 ms).
 
-- **A stomp on one switch waits 50 ms for the other** (`STOMP_WINDOW_TICKS`). If
-  the other goes down inside that time, whichever landed first, the two are one
-  stomp on both, and the motion pedal switches at the tick the second one lands.
-  If not, the single stomp acts when the 50 ms are up. Before there was a stomp on
-  both, a single stomp acted as the switch went down.
-- **A switch that is already held does not make a stomp on the other a stomp on
-  both.** A foot resting on one switch leaves the other working alone.
-- **A switch has to be up 30 ms before its next press counts** (`RELEASE_TICKS`),
-  so a bouncing contact stomps once, and switches held at power-on (the
-  bootloader) are not a stomp.
+- **A stomp acts when the foot comes off.** One switch pressed and let go
+  switches its pedal at the tick it is let go, however long it was held. No timer
+  decides anything, so nothing is added between the foot and the sound.
+- **Both down together at any point of a press are the motion pedal.** It makes no
+  difference which went down first, how far apart, or which comes up first: the
+  motion pedal switches at the tick the second one is let go, and neither the dirt
+  nor the space changes. A foot resting on one switch and a tap on the other is
+  therefore also a stomp on both.
+- **Contact chatter**: a switch's reading is believed only once the switch has kept
+  its state 30 ms (`BOUNCE_TICKS`). After a switch closes, an open reading within
+  30 ms is not a release; after it opens, a closed reading within 30 ms is not a
+  new press. Nothing waits on that: a switch that has been down 30 ms is let go at
+  the first tick it reads open. Only a press shorter than 30 ms counts when its 30
+  ms are up.
+- **Switches held at power-on** (the bootloader's chord, or one foot on the pedal)
+  are not a press, and letting them go is not a stomp.
 - **The motion pedal's switch is over its knob**: switched off it is off wherever
   the knob is, and switched on it is still off with the knob fully left.
 
@@ -1509,7 +1515,8 @@ left LED dark with short flashes and the right one lit with short gaps. Still LE
 mean the motion pedal is off. The blink keeps between one and three a second: the
 sweep's own rate, doubled until it is at least one a second or halved until it is
 at most three (`blink_hz`). It shows the sweep's rate, not where the sweep is. A
-blink starts with its blip, so the LEDs answer a stomp on both at once.
+blink starts with its blip, so the LEDs answer a stomp on both as the feet come
+off.
 
 | Motion pedal | Speed knob | Sweep | Blink | Blip | Lit, pedal on | Lit, pedal off |
 |--------------|------------|------:|------:|-----:|--------------:|---------------:|
@@ -1766,7 +1773,7 @@ resets it in thread mode, where the audio callback simply interrupts it, and the
 board takes it back (`Board::give_clean`). Meanwhile it plays without that reverb,
 and a reverb that is not back yet does not come in.
 
-The image is 401,776 of the 491,520 bytes the bootloader copies. On the pedal, the
+The image is 401,632 of the 491,520 bytes the bootloader copies. On the pedal, the
 load is in the defmt log once a second and in the USB `Status` reply, as for
 `sonido_pedal`.
 
@@ -1808,10 +1815,10 @@ show:
   down sounds the middle pedal, raise `TOGGLE_SETTLE_S`.
 - Whether the motion knob's left stop reads under 3% (if the motion pedal will not
   switch off, `hothouse_diag` shows the knob's reading).
-- The footswitches' 30 ms debounce, and whether one foot lands both switches
-  within 50 ms of each other. If a stomp on both flips the dirt and the space
-  instead of the motion, raise `STOMP_WINDOW_TICKS`; if single stomps feel late,
-  lower it.
+- Whether one foot lands both footswitches so that they are down together, and
+  whether a stomp that acts as the foot comes off feels right under the foot.
+- Whether 30 ms covers the footswitches' contact chatter (`BOUNCE_TICKS`). If one
+  stomp ever switches a pedal on and straight off again, raise it.
 - Whether the LEDs' blips read at a glance: a 30 to 60 ms gap in a lit LED is the
   one to look at, above all in daylight. `WINK_MIN_TICKS`, `WINK_MAX_TICKS` and
   `BLINK_HZ` set it.

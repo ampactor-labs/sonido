@@ -17,10 +17,12 @@
 //! | Both footswitches together | Motion on/off. While it sounds, both LEDs blink at its speed |
 //! | Both footswitches held at power-on | The USB bootloader (DFU), for a firmware update |
 //!
-//! A stomp on one footswitch waits 50 ms for the other one: inside that
-//! time the two are one stomp on both, which acts at once; otherwise the
-//! single stomp acts when the 50 ms are up. The motion pedal is also off
-//! whenever its lower knob is fully left, whatever its switch says.
+//! A stomp acts when the foot comes off, with no timer in it. One
+//! footswitch pressed and let go switches its pedal as it is let go. If both
+//! are down together at any point of a press, that press is the motion
+//! pedal, which switches when both have been let go, and neither the dirt
+//! nor the space changes. The motion pedal is also off whenever its lower
+//! knob is fully left, whatever its switch says.
 //!
 //! The LEDs while the motion pedal sounds: a lit one winks off and a dark
 //! one flashes on, both together, for 30 to 60 ms, one to three times a

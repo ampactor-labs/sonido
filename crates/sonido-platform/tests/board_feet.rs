@@ -8,15 +8,12 @@
 //! board.
 
 use sonido_platform::board::{Board, DIRT, MOTION, Panel, SPACE};
-use sonido_platform::board_feet::{
-    Feet, Lights, STOMP_WINDOW_TICKS, Stomp, Switched, TICK_MS, blink_hz, wink_ticks,
-};
+use sonido_platform::board_feet::{Feet, Lights, Stomp, Switched, TICK_MS, blink_hz, wink_ticks};
 use sonido_registry::EffectRegistry;
 
 const SR: f32 = 48_000.0;
 /// One control tick of audio.
 const TICK: usize = (SR as usize) * (TICK_MS as usize) / 1000;
-const WINDOW: usize = STOMP_WINDOW_TICKS as usize;
 
 /// The pedal: its panel, and everything the firmware keeps behind it.
 struct Rig {
@@ -73,14 +70,23 @@ impl Rig {
             .collect()
     }
 
-    /// A stomp: the switches down for 100 ms, the right one `gap` ticks
-    /// after the left (before it when `gap` is negative), then both up long
-    /// enough for the next stomp to count.
-    fn stomp(&mut self, left: bool, right: bool, gap: isize) {
-        for t in 0..10isize {
-            self.tick(left && t >= (-gap).max(0), right && t >= gap.max(0));
+    /// A stomp: `left` down from tick 0 for `left_ticks` and `right` down
+    /// from tick `right_from` for `right_ticks` (0 ticks: not pressed), then
+    /// both up long enough for the next stomp to count.
+    fn press(&mut self, left_ticks: usize, right_from: usize, right_ticks: usize) {
+        let end = left_ticks.max(right_from + right_ticks);
+        for t in 0..end {
+            self.tick(
+                t < left_ticks,
+                (right_from..right_from + right_ticks).contains(&t),
+            );
         }
         self.run(10, false, false);
+    }
+
+    /// A stomp on the left switch alone, the right one alone, or both.
+    fn stomp(&mut self, left: bool, right: bool) {
+        self.press(if left { 10 } else { 0 }, 0, if right { 10 } else { 0 });
     }
 
     fn on(&self) -> (bool, bool, bool) {
@@ -106,54 +112,71 @@ fn the_pedal_powers_on_with_all_three_pedals_on() {
 #[test]
 fn the_left_switch_is_the_dirt_and_the_right_one_the_space() {
     let mut rig = Rig::new();
-    rig.stomp(true, false, 0);
+    rig.stomp(true, false);
     assert_eq!(rig.on(), (false, true, true));
-    rig.stomp(false, true, 0);
+    rig.stomp(false, true);
     assert_eq!(rig.on(), (false, true, false));
-    rig.stomp(true, false, 0);
-    rig.stomp(false, true, 0);
+    rig.stomp(true, false);
+    rig.stomp(false, true);
     assert_eq!(rig.on(), (true, true, true));
 }
 
-/// A single stomp acts when the window closes, 50 ms after the switch goes
-/// down, and not before.
+/// A single stomp does nothing while the switch is down, however long, and
+/// acts at the tick it is let go.
 #[test]
-fn a_single_stomp_acts_when_the_window_closes() {
-    let mut rig = Rig::new();
-    for t in 0..WINDOW {
-        rig.tick(true, false);
-        assert_eq!(rig.on(), (true, true, true), "tick {t}");
-    }
-    rig.tick(true, false);
-    assert_eq!(rig.on(), (false, true, true));
-}
-
-/// Both switches inside the window switch the motion pedal and leave the
-/// dirt and the space as they were, whichever foot lands first.
-#[test]
-fn both_switches_together_are_the_motion_and_nothing_else() {
-    for gap in -(WINDOW as isize)..=WINDOW as isize {
+fn a_single_stomp_acts_when_the_switch_is_let_go() {
+    for held in [5, 30, 300] {
         let mut rig = Rig::new();
-        rig.stomp(true, true, gap);
-        assert_eq!(rig.on(), (true, false, true), "gap {gap}: off");
-        rig.stomp(true, true, gap);
-        assert_eq!(rig.on(), (true, true, true), "gap {gap}: on again");
+        for t in 0..held {
+            rig.tick(true, false);
+            assert_eq!(rig.on(), (true, true, true), "held, tick {t}");
+        }
+        rig.tick(false, false);
+        assert_eq!(rig.on(), (false, true, true), "let go after {held} ticks");
     }
-    // One tick too far apart they are a stomp each.
-    let mut rig = Rig::new();
-    rig.stomp(true, true, WINDOW as isize + 1);
-    assert_eq!(rig.on(), (false, true, false));
 }
 
-/// A stomp on both acts at the tick the second switch lands, with no wait.
+/// Both switches down together at any point switch the motion pedal and
+/// leave the dirt and the space as they were: whichever foot lands first,
+/// however far apart, and whichever comes up first.
 #[test]
-fn a_stomp_on_both_acts_at_once() {
+fn both_switches_down_together_are_the_motion_and_nothing_else() {
+    for (left_ticks, right_from, right_ticks) in [
+        (10, 0, 10),   // together
+        (10, 3, 10),   // the right one late, and up late
+        (30, 10, 5),   // the right one inside the left one's press
+        (12, 10, 40),  // a short overlap, then the right one held on
+        (200, 150, 5), // a foot resting on the left, then a tap on the right
+    ] {
+        for mirrored in [false, true] {
+            let mut rig = Rig::new();
+            let end = left_ticks.max(right_from + right_ticks);
+            for t in 0..end {
+                let first = t < left_ticks;
+                let second = (right_from..right_from + right_ticks).contains(&t);
+                let (left, right) = if mirrored {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                rig.tick(left, right);
+                assert_eq!(rig.on(), (true, true, true), "nothing until both are up");
+            }
+            rig.tick(false, false);
+            assert_eq!(
+                rig.on(),
+                (true, false, true),
+                "the motion, at the tick both are up"
+            );
+            rig.run(10, false, false);
+            rig.stomp(true, true);
+            assert_eq!(rig.on(), (true, true, true), "and on again");
+        }
+    }
+    // Never down together: a stomp each.
     let mut rig = Rig::new();
-    rig.tick(true, false);
-    rig.tick(true, false);
-    assert_eq!(rig.on(), (true, true, true));
-    rig.tick(true, true);
-    assert_eq!(rig.on(), (true, false, true));
+    rig.press(10, 10, 10);
+    assert_eq!(rig.on(), (false, true, false));
 }
 
 /// The motion pedal's knob is still its own off: fully left it is off
@@ -164,11 +187,11 @@ fn the_motion_knob_fully_left_is_off_under_either_switch_state() {
     rig.panel.lower[MOTION] = 0.0;
     rig.run(5, false, false);
     assert_eq!(rig.on(), (true, false, true));
-    rig.stomp(true, true, 0);
+    rig.stomp(true, true);
     rig.panel.lower[MOTION] = 0.5;
     rig.run(5, false, false);
     assert_eq!(rig.on(), (true, false, true), "switched off under the knob");
-    rig.stomp(true, true, 0);
+    rig.stomp(true, true);
     assert_eq!(rig.on(), (true, true, true));
 }
 
@@ -178,12 +201,12 @@ fn the_motion_knob_fully_left_is_off_under_either_switch_state() {
 fn with_the_motion_off_each_light_shows_its_pedal() {
     for (dirt, space) in [(true, true), (false, true), (true, false), (false, false)] {
         let mut rig = Rig::new();
-        rig.stomp(true, true, 0);
+        rig.stomp(true, true);
         if !dirt {
-            rig.stomp(true, false, 0);
+            rig.stomp(true, false);
         }
         if !space {
-            rig.stomp(false, true, 0);
+            rig.stomp(false, true);
         }
         assert_eq!(rig.on(), (dirt, false, space));
         let leds = rig.run(300, false, false);
@@ -204,10 +227,10 @@ fn with_the_motion_on_both_lights_wink_and_still_show_their_pedals() {
                 rig.panel.toggles[MOTION] = position;
                 rig.panel.upper[MOTION] = knob;
                 if !dirt {
-                    rig.stomp(true, false, 0);
+                    rig.stomp(true, false);
                 }
                 if !space {
-                    rig.stomp(false, true, 0);
+                    rig.stomp(false, true);
                 }
                 rig.run(20, false, false);
                 assert_eq!(rig.on(), (dirt, true, space));
@@ -248,31 +271,42 @@ fn with_the_motion_on_both_lights_wink_and_still_show_their_pedals() {
     }
 }
 
-/// A stomp on both is seen at once: the lights go still the tick the motion
-/// goes off, and wink the tick it comes back.
+/// A stomp on both is seen the tick the feet come off: the lights go still
+/// as the motion goes off, and wink as it comes back.
 #[test]
 fn the_lights_answer_a_stomp_on_both_at_once() {
     let mut rig = Rig::new();
+    rig.run(10, true, true);
+    assert_eq!(rig.on(), (true, true, true));
     // Off.
-    let leds = rig.tick(true, true);
+    let leds = rig.tick(false, false);
     assert_eq!(rig.on(), (true, false, true));
     assert_eq!(leds, [true, true]);
-    assert!(rig.run(60, true, true).iter().all(|&l| l == [true, true]));
-    rig.run(10, false, false);
+    assert!(rig.run(60, false, false).iter().all(|&l| l == [true, true]));
     // On again.
-    let leds = rig.tick(true, true);
+    rig.run(10, true, true);
+    let leds = rig.tick(false, false);
     assert_eq!(rig.on(), (true, true, true));
     assert_eq!(leds, [false, false], "a wink at once");
 }
 
-/// A foot resting on one switch: the other still works alone.
+/// Switches held as the pedal powers on (the bootloader's chord) are not a
+/// stomp when they are let go.
 #[test]
-fn one_switch_held_and_then_the_other_are_two_stomps() {
-    let mut rig = Rig::new();
-    rig.run(30, true, false);
-    assert_eq!(rig.on(), (false, true, true));
-    rig.run(30, true, true);
-    assert_eq!(rig.on(), (false, true, false));
+fn switches_held_at_power_on_change_nothing() {
+    let registry = EffectRegistry::new();
+    let mut rig = Rig {
+        board: Board::new(SR, |id| registry.create(id, SR)).expect("every board effect"),
+        feet: Feet::new(),
+        switched: Switched::ALL_ON,
+        lights: Lights::new(),
+        panel: Panel::NOON,
+    };
+    rig.run(100, true, true);
+    rig.run(20, false, false);
+    assert_eq!(rig.on(), (true, true, true));
+    rig.stomp(true, false);
+    assert_eq!(rig.on(), (false, true, true), "and the switches work");
 }
 
 /// The table the documentation quotes: at each motion pedal's slowest and
@@ -292,7 +326,7 @@ fn how_the_lights_blink() {
             rig.panel.toggles[MOTION] = position as u8;
             rig.panel.upper[MOTION] = knob;
             // Dirt on, space off: LED 1 is a lit light, LED 2 a dark one.
-            rig.stomp(false, true, 0);
+            rig.stomp(false, true);
             rig.run(20, false, false);
             let hz = rig.board.motion_rate_hz().expect("the motion is on");
             let blink = blink_hz(hz);
@@ -316,7 +350,12 @@ fn a_stomp_enum_names_every_switch() {
     for _ in 0..10 {
         feet.tick(false, false);
     }
-    assert_eq!(feet.tick(true, false), None);
-    let got: Vec<Stomp> = (0..10).filter_map(|_| feet.tick(true, false)).collect();
-    assert_eq!(got, [Stomp::Left]);
+    for _ in 0..10 {
+        assert_eq!(feet.tick(true, false), None);
+    }
+    assert_eq!(feet.tick(false, false), Some(Stomp::Left));
+    for _ in 0..10 {
+        assert_eq!(feet.tick(false, true), None);
+    }
+    assert_eq!(feet.tick(false, false), Some(Stomp::Right));
 }
