@@ -162,6 +162,8 @@ Measured 2026-10-22 on a Daisy Seed (STM32H750, Cortex-M7 at 480 MHz, the `Perfo
 
 The benchmark makes two passes over all 36 effects, each 8 warm-up blocks then 128 timed 32-sample stereo blocks of a 220 Hz sine, read with the DWT cycle counter. The first times the bare kernel on `XxxParams::default()` (`kernel=<name> mean=… worst=…` lines). The second times the **rig path**: the effect as `EffectRegistry::create` builds it (the smoothed adapter `PatchPlayer` runs on the pedal), one `process_block_stereo` per block, every parameter re-set to its own value every 15th block like the pedal's 100 Hz control tick (`rig=<name> mean=… worst=…` lines). The rig path costs 2 to 13 k cycles more per effect than the bare kernel, and it is what a rig runs, so its worst block is what the pedal budgets with.
 
+The `harmonic_habitat` rows, here and above, are from before it followed chords (2026-12-31); it has not been timed again on a Seed, and `cycle_table` keeps the old figure (see its module docs for instruction counts of the new kernel on a desktop).
+
 The table is the rig path's worst block, as recorded in `sonido_platform::cycle_table::EFFECT_CYCLES` (`crates/sonido-platform/src/cycle_table.rs`), which stores each rounded up to the next 1,000 cycles:
 
 | Effect | Worst block (cycles) | % of budget | `EFFECT_CYCLES` |

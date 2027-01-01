@@ -61,7 +61,7 @@ pub use filter::{FilterKernel, FilterParams};
 pub use flanger::{FlangerKernel, FlangerParams};
 pub use gate::{GateKernel, GateParams};
 pub use glitch::{GlitchKernel, GlitchParams};
-pub use harmonic_habitat::{HarmonicHabitatKernel, HarmonicHabitatParams};
+pub use harmonic_habitat::{HabitatPeak, HarmonicHabitatKernel, HarmonicHabitatParams};
 pub use limiter::{LimiterKernel, LimiterParams};
 pub use looper::{LooperKernel, LooperParams};
 pub use multiband_comp::{MultibandCompKernel, MultibandCompParams};

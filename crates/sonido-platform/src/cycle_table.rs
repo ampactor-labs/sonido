@@ -2,10 +2,11 @@
 //!
 //! One rule decides whether a rig runs on the pedal, used by the editor's
 //! export check (through `sonido_patch::validate_for_pedal`) and by the pedal
-//! itself, which refuses rigs sent over USB and skips jam effects that would
-//! break it: the measured worst blocks of a rig's effects, plus
-//! [`NODE_OVERHEAD_CYCLES`] per node, must stay within [`CHAIN_FRACTION`] of
-//! the block budget ([`chain_cycles`], [`chain_fits`]). Keyed by stable effect
+//! itself, which refuses rigs sent over USB: the measured worst blocks of a
+//! rig's effects, plus [`NODE_OVERHEAD_CYCLES`] per node, must stay within
+//! [`CHAIN_FRACTION`] of the block budget ([`chain_cycles`], [`chain_fits`]).
+//! Any three of the jam's own palette fit (`any_three_jam_effects_fit`), so
+//! picking an effect on the pedal is never refused. Keyed by stable effect
 //! UID ([`sonido_registry::EFFECT_UIDS`](../sonido_registry/constant.EFFECT_UIDS.html)).
 //!
 //! # Measured on a Daisy Seed
@@ -32,6 +33,18 @@
 //! 80% limit should therefore peak near 93%.
 //!
 //! Re-run `bench_kernels` after changing a kernel and update [`EFFECT_CYCLES`].
+//!
+//! # Not re-measured: `harmonic_habitat`
+//!
+//! Its figure is from before its pitch tracker was replaced by the note bank
+//! (2026-12-31), and no Seed was at hand to run `bench_kernels` again. On a
+//! desktop, counted under valgrind in the rig path on six-note chords that
+//! change every 0.6 s, the new kernel runs 52,600 x86-64 instructions a
+//! block on average and 54,400 in its heaviest block, against 72,100 for the
+//! old one, whose blocks all cost the same: the three `expf` a sample and
+//! seven of the eight oscillator sines a sample it no longer computes
+//! outweigh the bank and the two extra peaks. Instructions are not Cortex-M7
+//! cycles, so the old figure stays until the Seed says otherwise.
 
 /// Audio-block cycle budget: 480 MHz × (32 samples / 48 kHz) ≈ 320 k cycles.
 pub const CYCLE_BUDGET_PER_BLOCK: u32 = 320_000;
@@ -85,7 +98,7 @@ pub const EFFECT_CYCLES: &[(u16, u32)] = &[
     (33, 46_000),  // time_stretch — worst 45,723
     (34, 16_000),  // transient_shaper — worst 15,608
     (35, 204_000), // tuner — worst 203,837
-    (36, 114_000), // harmonic_habitat — worst 113,621
+    (36, 114_000), // harmonic_habitat — worst 113,621, before its note bank (see above)
 ];
 
 /// `(effect_uid, sdram_bytes)` for all 36 effects: heap at 48 kHz as the registry builds them.
@@ -125,7 +138,7 @@ pub const EFFECT_SDRAM: &[(u16, u32)] = &[
     (33, 1_049_032),  // time_stretch
     (34, 248),        // transient_shaper
     (35, 33_112),     // tuner
-    (36, 100_208),    // harmonic_habitat
+    (36, 102_840),    // harmonic_habitat
 ];
 
 /// Worst-case cycles/block for an effect UID, or `None` if unmeasured.
@@ -194,10 +207,24 @@ mod tests {
     }
 
     #[test]
-    fn heaviest_jam_fits_and_two_reverbs_do_not() {
+    fn the_hall_fits_beside_light_effects_only() {
         // distortion → reverb → bitcrusher: measured on the pedal at 89% peak.
         assert!(chain_fits([1, 11, 17]));
+        // distortion → delay → reverb, a guitarist's first chain, does not fit.
+        assert!(!chain_fits([1, 6, 11]));
         assert!(!chain_fits([11, 11]));
         assert!(!chain_fits([99]));
+    }
+
+    /// The jam never refuses a pick: its heaviest effect three times over
+    /// stays within the rule.
+    #[test]
+    fn any_three_jam_effects_fit() {
+        let heaviest = sonido_registry::JAM_EFFECT_IDS
+            .iter()
+            .map(|id| sonido_registry::effect_uid(id).unwrap())
+            .max_by_key(|uid| effect_cycles(*uid).unwrap())
+            .unwrap();
+        assert!(chain_fits([heaviest; 3]), "three of uid {heaviest}");
     }
 }

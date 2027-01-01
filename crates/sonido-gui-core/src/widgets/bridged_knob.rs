@@ -36,10 +36,9 @@ fn normalize(desc: Option<&ParamDescriptor>, value: f32, min: f32, max: f32) -> 
 
 /// Denormalize a \[0, 1\] value back to plain using the descriptor's scale, or linear fallback.
 fn denormalize(desc: Option<&ParamDescriptor>, normalized: f32, min: f32, max: f32) -> f32 {
-    desc.map_or_else(
-        || min + normalized * (max - min),
-        |d| d.denormalize(normalized),
-    )
+    desc.map_or(min + normalized * (max - min), |d| {
+        d.denormalize(normalized)
+    })
 }
 
 /// Format a plain parameter value for LED display based on its unit.

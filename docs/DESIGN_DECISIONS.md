@@ -1373,10 +1373,39 @@ Noon preset values for mix parameters were also changed from 100% (plugin insert
 - **Knob floors.** `knob_min_override` raises the knob's minimum for three parameters without touching the descriptor: delay time 30 ms, filter cutoff 150 Hz, bitcrusher bit depth 5.
 - **Tests.** `crates/sonido-effects/tests/noon_mapping.rs` runs `adc_to_param_biased` over every writable parameter of every registered effect (the ends reach min/max, noon is the default, the mapping never reverses); `crates/sonido-platform/tests/knob_calibration.rs` checks that each jam effect stays within ±1.5 dB of the dry guitar with every knob at noon.
 
+### Revision: Every Knob Sweeps End to End (2026-12-30)
+
+The 2026-10-22 rule kept one promise, noon is the default on every knob, at the
+cost of another: on a knob whose default is an end of its range, half the travel
+did nothing. Eleven of the jam's knobs were like that (distortion's dynamics, mix and
+waveshape, the bitcrusher's mix and jitter, the filter's type, the ring modulator's
+depth and waveform, the chorus's voices and feedback, the delay's ping-pong), and
+the player's report was that the knobs' ranges were "not rock n' roll".
+
+- **Home, not noon.** `knob_to_param` keeps the default at noon wherever it is
+  inside the knob's sweep. A default at an end of the sweep now uses the whole
+  travel, and that end is the knob's home (`knob_home` returns 0.0, 0.5 or 1.0).
+  The promise becomes: every knob at home is the voiced default, level-matched.
+  The jam never depended on noon for this, because a freshly picked effect starts
+  at its defaults and a knob takes over only once moved.
+- **Selectors get equal zones**, one per option, when the default is the first
+  option (the 2026-03-15 revision's point, without its mid-range noon: the first
+  option's zone starts at fully left).
+- **Voiced ends replace knob floors.** `knob_ends` gives a knob its own fully-left
+  and fully-right values (the three floors, plus drive, downsample, filter cutoff
+  and resonance, chorus rate, delay tone and reverb damping; the table is in
+  `docs/EMBEDDED.md`). The ends may run backwards: bit depth turns 12 → 8 → 5, so
+  up crushes more. Descriptors are untouched, as before.
+- **`adc_to_param_biased` is unchanged**, and still maps the jam's setup page
+  and `noon_mapping.rs`'s every-effect checks.
+- **Tests.** `knob_mapping.rs` sweeps every knob of every mapped effect: the ends
+  reach the sweep's ends, home selects the default, nothing reverses, and no
+  stretch of travel is dead. `knob_calibration.rs` now level-matches at home.
+
 ### References
 
 - `crates/sonido-platform/src/param_map.rs`: `adc_to_param()`, `adc_to_param_biased()`
-- `crates/sonido-platform/src/knob_mapping.rs`: `knob_map()`, `knob_to_param()` (noon = `desc.default`), knob floors
+- `crates/sonido-platform/src/knob_mapping.rs`: `knob_map()`, `knob_to_param()` (home = `desc.default`), `knob_home()`, voiced ends
 - `crates/sonido-effects/tests/noon_mapping.rs`, `crates/sonido-platform/tests/knob_calibration.rs`
 - ADR-028: Kernel Architecture (parameter ownership)
 - ADR-029: Hardware Serves the Kernel (design priority)

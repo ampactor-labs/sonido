@@ -146,7 +146,7 @@ fn decay_to_feedback(decay_s: f32, loop_len: f32, sr: f32) -> f32 {
 /// | 3 | `bandwidth_pct` | % | 0–100 | 80.0 |
 /// | 4 | `diffusion_pct` | % | 0–100 | 70.0 |
 /// | 5 | `size_pct` | % | 0–100 | 50.0 |
-/// | 6 | `mix_pct` | % | 0–100 | 50.0 |
+/// | 6 | `mix_pct` | % | 0–100 | 35.0 |
 /// | 7 | `output_db` | dB | −6–+6 | 0.0 |
 #[derive(Debug, Clone, Copy)]
 pub struct PlateReverbParams {
@@ -201,7 +201,7 @@ impl Default for PlateReverbParams {
             bandwidth_pct: 80.0,
             diffusion_pct: 70.0,
             size_pct: 50.0,
-            mix_pct: 50.0,
+            mix_pct: 35.0,
             output_db: 0.0,
         }
     }
@@ -307,7 +307,10 @@ kernel_params! {
             get: this.size_pct,
             set: |v| this.size_pct = v;
 
-        [6] ParamDescriptor::mix().with_id(ParamId(2706), "plate_mix"),
+        // Voiced at 35% like the hall's: at an even blend the plate sat
+        // 1.9 dB under a strummed guitar, outside the pedal's ±1.5 dB.
+        [6] ParamDescriptor::mix().with_id(ParamId(2706), "plate_mix")
+            .with_default(35.0),
             smoothing: SmoothingStyle::Standard, // mix_pct
             get: this.mix_pct,
             set: |v| this.mix_pct = v;

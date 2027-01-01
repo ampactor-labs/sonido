@@ -261,7 +261,7 @@ fn yin_interpolate(tau_est: usize, [x0, x1, x2]: [f32; 3], sample_rate: f32) -> 
     } else {
         tau_est as f32
     };
-    (tau_f >= 1.0).then(|| sample_rate / tau_f)
+    (tau_f >= 1.0).then_some(sample_rate / tau_f)
 }
 
 /// Convert a detected frequency to cents deviation from the nearest 12-TET note.

@@ -61,9 +61,14 @@ use alloc::{boxed::Box, vec::Vec};
 /// knobs' zones (fully left is an empty slot, then these): dirt, color,
 /// motion, space.
 ///
-/// Rigs sent from the editor can use any registered effect that fits the
-/// pedal's CPU rule; this is only the jam's palette. Jams are stored by
-/// effect UID, so the order is free to change.
+/// Any three of them run together within the pedal's CPU rule
+/// (`sonido_platform::cycle_table`), so a pick is never refused. That is why
+/// the jam's reverb is the plate: the hall (`reverb`) takes 62% of a block by
+/// itself and was refused beside most pairs of effects. Rigs sent from the
+/// editor can use any registered effect that fits the rule, the hall
+/// included, and a saved jam keeps a hall it already holds; this is only the
+/// jam's palette. Jams are stored by effect UID, so the order is free to
+/// change.
 pub const JAM_EFFECT_IDS: &[&str] = &[
     "distortion",
     "bitcrusher",
@@ -72,7 +77,7 @@ pub const JAM_EFFECT_IDS: &[&str] = &[
     "chorus",
     "phaser",
     "delay",
-    "reverb",
+    "plate_reverb",
 ];
 
 // ---------------------------------------------------------------------------
@@ -857,7 +862,11 @@ impl EffectRegistry {
 
 #[cfg(test)]
 mod tests {
+    // The test harness links std whatever the crate's features are.
+    extern crate std;
+
     use super::*;
+    use std::{format, string::String};
 
     #[test]
     fn test_registry_creation() {

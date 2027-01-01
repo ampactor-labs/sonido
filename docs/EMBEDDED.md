@@ -60,14 +60,14 @@ adapter, the form the pedal plays), measured on the host.
 | chorus | 23,704 | 4 modulated `InterpolatedDelay` lines |
 | phaser | 752 | Allpass stages and LFOs held inline |
 | delay | 776,432 | 2 s stereo delay lines plus diffusion allpasses |
-| reverb | 118,276 | 8 FDN delay lines, modulated allpasses, early-reflection tap delay, stereo predelay |
+| plate_reverb | 106,188 | Input diffusion allpasses, a two-half modulated tank, predelay |
 
 The heaviest of the other effects a rig can hold: looper 23,040,312 (60 s
-stereo), time_stretch 1,049,032, texture 524,912, glitch 524,608, spring_reverb
-114,780, plate_reverb 106,188, harmonic_habitat 100,208.
+stereo), time_stretch 1,049,032, texture 524,912, glitch 524,608, reverb 118,276
+(the hall), spring_reverb 114,780, harmonic_habitat 102,840.
 
 The jam runs up to 3 effects at once; its heaviest combination is
-delay + reverb + chorus = 918,412 bytes (~0.9 MB). That exceeds the AXI SRAM
+delay + plate_reverb + chorus = 906,324 bytes (~0.9 MB). That exceeds the AXI SRAM
 (which holds the code anyway), so the pedal puts its heap on the 64 MB SDRAM,
 where any combination fits with room to spare; a rig is refused only if its
 effects' `EFFECT_SDRAM` sum passes `SDRAM_BUDGET_BYTES` (64 MB). See
@@ -101,7 +101,7 @@ build it from its own directory, where `.cargo/config.toml` sets the
 linker scripts (`link.x`, `defmt.x`), so a `RUSTFLAGS` variable (which replaces
 config rustflags) can't drop them. It also names the build (`SONIDO_FIRMWARE_VERSION`,
 from `git describe`, which `sonido pedal info` reports) and embeds the factory rigs.
-CI's `firmware` job builds and size-checks `sonido_pedal.bin`, and releases attach it.
+CI's `firmware` job builds and size-checks `sonido_pedal.bin` and `pedalboard.bin`, and releases attach `sonido_pedal.bin`.
 
 ```bash
 # Cross-compile check (no flash)
@@ -131,9 +131,10 @@ cargo check --examples --features alloc,platform
 | 4 | `single_effect.rs` | One kernel via `EffectSlot` + biased knob mapping, noon = default (distortion by default) | Hothouse |
 | 4 | `single_delay.rs`, `single_reverb.rs` | One kernel driven directly via `from_knobs()` | Hothouse |
 | 5 | `sonido_pedal.rs` | The pedal: a rig player (`PatchPlayer`) over the jam, the flash rig bank and the factory rigs, USB rig link, state saved to flash | Hothouse |
+| 5 | `pedalboard.rs` | The pedalboard: three pedals in a row, one per column of the panel (`sonido_platform::board`); no rigs, never touches the flash | Hothouse |
 
-Examples that need features (`required-features` in `Cargo.toml`): `sonido_pedal`
-and `single_effect` need `--features alloc,platform`; `graph_audio_test`,
+Examples that need features (`required-features` in `Cargo.toml`): `sonido_pedal`,
+`pedalboard` and `single_effect` need `--features alloc,platform`; `graph_audio_test`,
 `qspi_test`, `single_delay` and `single_reverb` need `--features alloc`.
 
 ### Modern Rust on Daisy Seed
@@ -195,34 +196,51 @@ The ADC→parameter conversions are in `sonido-platform`, not in this crate:
 `crates/sonido-platform/src/param_map.rs` (`adc_to_param`, `adc_to_param_biased`)
 and `knob_mapping.rs` (`knob_map`, `knob_to_param`).
 
-### Biased Knob Mapping (Noon = Default)
+### Knob Sweeps (Home = Default)
 
-The Hothouse 6-knob pedal uses a "noon = sweet spot" convention: knobs at 12 o'clock
-should produce a musically useful tone. The sweet spot is the parameter's
-**descriptor default**: every effect's defaults are its voiced sweet spot, level-matched
-by the level contract (`sonido_core::level`), so a pedal with every knob at noon and a
-freshly opened plugin start with identical settings. There is no separate noon table.
-The pedal gets this by biasing the ADC-to-parameter mapping curve; it does not narrow
+The Hothouse 6-knob pedal voices every knob for a guitar: the whole travel does
+something, and each knob has a **home** position that selects the parameter's
+**descriptor default**. Every effect's defaults are its voiced sweet spot,
+level-matched by the level contract (`sonido_core::level`), so a pedal with every
+knob at home and a freshly opened plugin start with identical settings. There is no
+separate noon table. The pedal shapes the knob-to-parameter curve; it does not narrow
 the descriptor ranges (see ADR-030).
 
-`sonido_platform::adc_to_param_biased(desc, noon, normalized)` splits the knob travel at the center:
-- `[0.0, 0.5]` maps `desc.min` → `noon`
-- `[0.5, 1.0]` maps `noon` → `desc.max`
+`sonido_platform::knob_to_param(effect_id, param_idx, desc, normalized)`
+(`crates/sonido-platform/src/knob_mapping.rs`) is what the firmware calls:
 
-Both halves use the descriptor's `ParamScale` (Linear, Logarithmic, Power).
-STEPPED parameters use the same split, rounded to whole steps, so noon selects the
-default option: the options below it share the left half of the travel, and the
-options above it share the right half (if the default is the first option, the whole
-left half selects it). Noon selects the default even at an end of the range: a
-parameter voiced at its maximum (a distortion's 100% mix) sweeps its whole range in
-the left half and stays at the maximum across the right half.
+- **Noon is home** for a parameter whose default is inside the knob's sweep.
+  `[0.0, 0.5]` runs from the left end to the default and `[0.5, 1.0]` from the
+  default to the right end, each along the descriptor's `ParamScale` (Linear,
+  Logarithmic, Power).
+- **A default at an end of the sweep uses the whole travel.** A mix voiced fully wet
+  (distortion, bitcrusher), an extra voiced off (dynamics, jitter, chorus feedback)
+  or a depth voiced full (ring modulator) sweeps its range from fully left to fully
+  right, and its home is that end. Holding such a knob to "noon is the default" left
+  half of its travel doing nothing.
+- **STEPPED** parameters round to whole steps. A selector whose default is its first
+  option (waveshape, filter type, ring-mod waveform, chorus voices, ping-pong) gets
+  one equal zone per option, left to right.
+- **Voiced ends.** `knob_ends()` gives a knob its own fully-left and fully-right
+  values where the descriptor's whole range is not what a guitar wants under the
+  hand. The ends may run backwards, so that turning a knob up always means more of
+  the effect:
 
-Firmware calls the wrapper `sonido_platform::knob_to_param`, which uses the descriptor
-default as noon and applies per-effect knob floors that tighten the descriptor's
-minimum for hardware travel only (`knob_min_override`): delay time starts at 30 ms
-(below that, echoes sound like comb filtering), filter cutoff at 150 Hz (below that, a
-resonant low-pass on guitar is silent) and bitcrusher bit depth at 5 (below that, a
-guitar at instrument level never crosses the first quantization step):
+| Knob | Descriptor range | Knob sweep (left · home · right) | Why |
+|------|------------------|----------------------------------|-----|
+| Distortion drive | 0 to 40 dB | 10 · 26 · 40 dB | Below 10 dB a guitar never reaches the clipper |
+| Bitcrusher bit depth | 2 to 16 bits | 12 · 8 · 5 bits | Turned round: up crushes more. Above 12 bits nothing is heard; below 5 a guitar is silent |
+| Bitcrusher downsample | 1 to 64 | 1 · 4 · 32 | Past 32 (a 1.5 kHz sample rate) only noise is left |
+| Filter cutoff | 20 Hz to 20 kHz | 150 Hz · 2.2 kHz · 8 kHz | Below 150 Hz a resonant low-pass on guitar is silent; above 8 kHz a guitar has nothing left to filter |
+| Filter resonance | Q 0.1 to 20 | 0.7 · 3 · 12 | From flat to a whistle |
+| Chorus rate | 0.1 to 10 Hz | 0.1 · 0.8 · 7 Hz | Up to a rotary speaker's fast speed |
+| Delay time | 1 ms to 2 s | 30 ms · 380 ms · 2 s | Below 30 ms echoes are a comb filter |
+| Delay tone (feedback LP) | 200 Hz to 20 kHz | 600 Hz · 6 kHz · 14 kHz | From dub-dark to clear |
+| Reverb damping (plate and hall) | 0 to 100% | 10 · default · 85% | The ends were a tail with no top at all and one that never darkens |
+
+`knob_home(effect_id, param_idx, desc)` returns a knob's home position (0.0, 0.5 or
+1.0). The pedal guide (`sonido pedal controls --text <effect>`) prints each knob's
+sweep from these functions.
 
 ```rust
 use sonido_platform::knob_mapping::{knob_map, knob_to_param, NULL_KNOB};
@@ -240,32 +258,36 @@ for k in 0..6 {
 
 `EffectSlot::apply_knobs()` does exactly this.
 
-To change what noon sounds like, change the effect's default (descriptor and
+To change what home sounds like, change the effect's default (descriptor and
 `Params::default` together; `ParamDescriptor::with_default` sets it on a factory
 descriptor), then re-run the level calibration
 (`cargo run -p sonido-effects --example calibrate --release`) so the new default
-stays level-matched. The jam's setup page biases its own three knobs the same way
-(`adc_to_param_biased`, noon at the default): input −12..+12 dB and master −60..+12 dB
-with 0 dB at noon, morph time 0.2 to 5 s (logarithmic) with 1 s at noon. `adc_to_param()`
-(linear mapping) remains available for controls with no sweet spot.
+stays level-matched. The jam's setup page biases its own three knobs with
+`sonido_platform::adc_to_param_biased(desc, noon, normalized)`
+(`crates/sonido-platform/src/param_map.rs`), which splits the travel at noon the same
+way: input −12..+12 dB and master −60..+12 dB with 0 dB at noon, morph time 0.2 to 5 s
+(logarithmic) with 1 s at noon. `adc_to_param()` (linear mapping) remains available
+for controls with no sweet spot.
 
 ### Knob Mapping Verification
 
 The mapping functions are in `sonido-platform`, which builds on the host, so
 `param_map.rs` and `knob_mapping.rs` have their own unit tests
-(`cargo test -p sonido-platform`). Two integration tests run the real
-`adc_to_param_biased` against every registered effect:
+(`cargo test -p sonido-platform`), and two integration tests run the real functions
+against the registered effects:
 
 | Test | What it catches |
 |------|----------------|
-| `noon_mapping.rs` `biased_mapping_endpoints` (sonido-effects) | Dead zone where knob 0→min or knob 1→max fails, for every writable parameter |
-| `noon_mapping.rs` `noon_is_the_default` | Knob center doesn't select the descriptor default |
-| `noon_mapping.rs` `biased_mapping_monotonic` | Non-monotonic output from the biased split |
-| `knob_calibration.rs` `noon_is_level_matched_and_extremes_are_usable` (sonido-platform) | A jam effect at noon more than ±1.5 dB (integrated LUFS) from the dry guitar; a knob extreme outside −15..+8 dB (K3, the level knob: −30..+13 dB) or non-finite |
+| `knob_mapping.rs` `every_knob_sweeps_end_to_end_through_its_default` | A knob of any mapped effect that misses an end of its sweep, whose home does not select the default, or that turns back on itself |
+| `knob_mapping.rs` `no_knob_has_a_dead_half` | A stretch of travel that changes nothing: more than one option of a three-way selector, or any at all on a continuous control |
+| `knob_mapping.rs` `sweeps_hold_their_defaults` | A voiced end outside the descriptor's range, or a sweep that leaves the default off the knob |
+| `noon_mapping.rs` (sonido-effects) | `adc_to_param_biased` over every writable parameter of every effect: the ends reach min/max, noon is the default, the mapping never reverses |
+| `knob_calibration.rs` `home_is_level_matched_and_extremes_are_usable` (sonido-platform) | A jam effect at home more than ±1.5 dB (integrated LUFS) from the dry guitar; a knob extreme outside −15..+8 dB (K3, the level knob: −30..+13 dB) or non-finite |
 
-`knob_calibration.rs` drives each of the 8 `JAM_EFFECT_IDS` through its `knob_map`
-and `knob_to_param` with a synthetic strummed guitar peaking at −20 dBFS
-(`sonido_analysis::signals::strummed_guitar`); `--nocapture` prints the table.
+`knob_calibration.rs` drives each of the 8 `JAM_EFFECT_IDS`, and the hall reverb a
+saved jam may still hold, through its `knob_map` and `knob_to_param` with a synthetic
+strummed guitar peaking at −20 dBFS (`sonido_analysis::signals::strummed_guitar`);
+`--nocapture` prints the table.
 
 **READ_ONLY diagnostic params** are metering outputs that no knob can write. The
 mapping tests skip them and no knob map points at them:
@@ -725,7 +747,7 @@ output-side.
 |---------|---------------|--------|
 | `tone_out.rs` | DAC → analog output path | 440 Hz sine wave to output jack |
 | `square_out.rs` | DAC → analog output path (max amplitude) | 1 kHz full-scale square wave to output jack |
-| `hothouse_diag.rs` | Audio passthrough + input levels + 6 knobs + GPIO (FS, toggles) | `AUDIO in=-46.8dBFS ... \| K1=... \| FS1=... T3=...` via USB serial every 2 seconds |
+| `hothouse_diag.rs` | Audio passthrough + input levels + 6 knobs (position and noise) + GPIO (FS, toggles) | `AUDIO in=-46.8dBFS ... \| K1=... \| FS1=... T3=...` and `MOVED K1=...` via USB serial every 2 seconds |
 
 #### Build & Flash
 
@@ -755,7 +777,16 @@ Output repeats every 2 seconds:
 
 ```
 AUDIO in=-46.8dBFS rms=0.0045 peak=0.0078 | K1=0.51 K2=0.00 K3=1.00 K4=0.25 K5=0.75 K6=0.33 | FS1=OFF FS2=OFF T1=MID T2=MID T3=UP
+MOVED K1=0.0% K2=0.0% K3=0.0% K4=0.0% K5=0.0% K6=0.0%
 ```
+
+`MOVED` is how much of its travel each knob's reading covered in those 2 seconds. A
+knob nobody touches reads 0.0%, because the control task holds a reading until it
+moves 0.15% (`KNOB_HYSTERESIS`); anything above that on a resting knob is noise from
+the pot or the ADC, and above about 1.5% it could flip a pick knob between two
+effects. To check a knob: rest it and read 0.0%; turn it fully left and right and
+read 0.00 and 1.00; turn K1 past noon (LED 1 lights) and see that no other knob's
+reading shifts.
 
 #### Diagnostic Test Sequence
 
@@ -784,7 +815,8 @@ When debugging audio issues on the Hothouse, run these in order:
      is output-only.
    - **RMS changes when a cable/instrument is plugged in** → the codec ADC is
      reading a real signal, so the analog input path works.
-   - **K1 to K6 values respond to knob turns** → the ADC and control path work.
+   - **K1 to K6 values respond to knob turns**, reach 0.00 and 1.00, and read
+     `MOVED` 0.0% at rest → the ADC and control path work.
 
 ### Build & Flash Reference
 
@@ -941,19 +973,27 @@ every T2 position and are saved with the jam in the state sector.
 
 **Picking effects.** A pick knob's travel is nine equal zones: fully left is an
 empty slot, then `JAM_EFFECT_IDS` in order (distortion, bitcrusher, filter, ringmod,
-chorus, phaser, delay, reverb). A knob near a zone's edge stays in its zone until it
-is 15% of a zone past it (`pick_zone`), and a pick loads only once the knob has
-rested in its zone for 0.3 s (`PICK_SETTLE_TICKS` = 30 polls), so sweeping past
+chorus, phaser, delay, plate_reverb). A knob near a zone's edge stays in its zone
+until it is 15% of a zone past it (`pick_zone`), and a pick loads only once the knob
+has rested in its zone for 0.3 s (`PICK_SETTLE_TICKS` = 30 polls), so sweeping past
 effects does not build each one. A newly picked effect starts at its voiced defaults
-(what noon gives on every knob), with A and B equal. A pick that would take the jam
-past the pedal's CPU rule (`cycle_table::chain_fits`, see
-[Chain Configurations](#chain-configurations)) is refused, and LED 1 blinks 4 (over
-budget); with a reverb loaded that rules out a second reverb, and next to reverb and
-distortion only filter, ringmod or bitcrusher fit.
+(what every knob's home position gives), with A and B equal.
+
+**Every pick loads.** Any three of the palette run within the pedal's CPU rule
+(`cycle_table::chain_fits`, see [Chain Configurations](#chain-configurations)): the
+heaviest jam the pick knobs can make, three plates, is estimated at 68.8% of a block
+against the 80% limit. That is why the jam's reverb is the plate (73,000 cycles) and
+not the hall (`reverb`, 198,000 cycles, 62% of a block by itself). With the hall in
+the palette, a pick that took the jam past the rule was refused with LED 1 blinking
+4: the hall after distortion and delay, or anything from chorus up beside distortion
+and the hall. A jam saved by earlier firmware keeps a hall it holds, and its knobs
+still edit it (the pedal tracks each slot's effect by UID, `Pedal::want`); only
+beside such a hall can a pick still be refused (LED 1 blinks 4, over budget, and the
+slot keeps what it had). Turning that slot's own pick knob replaces the hall.
 
 **A/B editing.** With T2 up the knobs write the focused (T1) slot's A state, with T2
 down its B state, through the effect's `knob_map` and `knob_to_param` (noon = the
-descriptor default, see [Biased Knob Mapping](#biased-knob-mapping-noon--default)):
+descriptor default, see [Knob Sweeps](#knob-sweeps-home--default)):
 K1 the effect's extra control, K2 its mix, K3 its output level, and K4 to K6 its three
 main controls ([Jam Effect List](#jam-effect-list-and-knob-mapping)). The first move
 out of A seeds each slot's B as a copy of A, so a slot whose B was never edited does
@@ -1209,7 +1249,7 @@ bootloader then starts whatever is in QSPI.
 
 | LED | Meaning |
 |-----|---------|
-| LED1 (over FS1, on/off) | Lit while the pedal is on, dark when off. Blinks the rig's position after a rig change, or an error code for a refused rig or a refused jam pick (4: over budget) |
+| LED1 (over FS1, on/off) | Lit while the pedal is on, dark when off. Blinks the rig's position after a rig change, or an error code for a refused rig (or, beside a hall reverb from a saved jam, a refused jam pick: 4, over budget) |
 | LED2 (over FS2, time) | T2 up or down: a 70 ms flash on every beat of the tapped tempo (`BEAT_FLASH_S`). T2 in the middle, where FS2 glides: dark at A, lit at B, flickering while it glides. Dark when off |
 
 Each LED shows what the footswitch below it does (`controls::led1` / `led2` in
@@ -1232,13 +1272,16 @@ by this position, so the list can change order:
 | Zone | Effect ID | `knob_map` (K1 to K6 → param index) | K1 · K2 · K3 \| K4 · K5 · K6 |
 |---:|---|---|---|
 | 1 | `distortion` | `[5, 4, 2, 0, 1, 3]` | dynamics · mix · output \| drive · tone · shape |
-| 2 | `bitcrusher` | `[—, 3, 4, 0, 1, 2]` | unused · mix · output \| bits · downsample · jitter |
+| 2 | `bitcrusher` | `[—, 3, 4, 0, 1, 2]` | unused · mix · output \| bit depth (up crushes more) · downsample · jitter |
 | 3 | `filter` | `[—, —, 2, 0, 1, 3]` | unused · unused · output \| cutoff · resonance · type |
 | 4 | `ringmod` | `[—, 3, 4, 0, 1, 2]` | unused · mix · output \| frequency · depth · waveform |
 | 5 | `chorus` | `[3, 2, 8, 0, 1, 4]` | voices · mix · output \| rate · depth · feedback |
 | 6 | `phaser` | `[2, 4, 9, 0, 1, 3]` | stages · mix · output \| rate · depth · feedback |
 | 7 | `delay` | `[3, 2, 9, 0, 1, 4]` | ping-pong · mix · output \| time · feedback · feedback LP |
-| 8 | `reverb` | `[3, 4, 7, 0, 1, 2]` | pre-delay · mix · output \| room size · decay · damping |
+| 8 | `plate_reverb` | `[2, 6, 7, 5, 0, 1]` | pre-delay · mix · output \| size · decay · damping |
+
+The hall (`reverb`, `[3, 4, 7, 0, 1, 2]`) keeps the same layout, pre-delay · mix ·
+output \| room size · decay · damping, for a saved jam that still holds it.
 
 A dash in a map is `NULL_KNOB` (knob unused). The Hothouse's knobs are in two rows,
 and every map follows the pedal's knob rule:
@@ -1248,12 +1291,12 @@ and every map follows the pedal's knob rule:
 | Top: levels and extras | K1 | A secondary control (stages, voices, ping-pong, pre-delay, …) |
 | | K2 | The wet/dry mix, when the effect has one |
 | | K3 | A volume: the effect's output level (the master on the setup page and in the factory rigs) |
-| Bottom: the sound | K4 K5 K6 | The three controls that shape the effect most; K4 is always its main control (param 0) |
+| Bottom: the sound | K4 K5 K6 | The three controls that shape the effect most, the main one on K4 |
 
 The maps are defined in `knob_map()` in `crates/sonido-platform/src/knob_mapping.rs`,
 keyed by registry ID (it also maps 7 effects that are not in the jam).
 `knob_to_param()` in the same file turns a 0 to 1 knob reading into a parameter
-value on the biased curve:
+value along the knob's sweep ([Knob Sweeps](#knob-sweeps-home--default)):
 
 ```rust
 pub const NULL_KNOB: u8 = 0xFF; // sentinel for unmapped knobs
@@ -1271,7 +1314,7 @@ pub fn knob_map(effect_id: &str) -> Option<[u8; 6]> {
 ```
 
 The map's unit tests check the rule for every jam effect (`k3_is_the_level_and_the_sound_is_below`:
-K3 mapped, K4 = param 0).
+K3 is the output level, K4 to K6 are mapped).
 
 Jam effects are built like every rig's, by UID through the registry
 (`patch_loader::make_effect`).
@@ -1312,21 +1355,22 @@ curated.
    implementation (the `descriptor(index)` calls in the kernel file). Use `NULL_KNOB`
    (0xFF) for unused knobs and follow the knob rule: K1 a secondary control, K2 the
    mix, K3 the output level, K4 to K6 the three main controls with K4 the main one
-   (param 0). Add its ID to `jam_ids()` in that file's tests, which check every jam
-   effect against the rule. Add a knob floor in `knob_min_override()` if the bottom
-   of a range is unusable on guitar.
+   . That file's tests check every mapped effect against the rule and sweep every
+   knob. Give a knob its own ends in `knob_ends()` if part of a range is unusable on
+   guitar.
 
-3. **Voice it at noon.** Noon is the descriptor default, so the defaults must be
-   the sweet spot, level-matched by the effect's calibration (re-run
+3. **Voice it at home.** A knob's home is the descriptor default, so the defaults
+   must be the sweet spot, level-matched by the effect's calibration (re-run
    `cargo run -p sonido-effects --example calibrate --release` after changing them).
 
 4. **Test it on the host:**
    ```bash
    cargo test -p sonido-platform --test knob_calibration -- --nocapture
    ```
-   which checks the new effect at noon and at every knob's extremes. Its
+   which checks the new effect at home and at every knob's extremes. Its
    `EFFECT_CYCLES` entry (all 36 effects are measured) determines which effects it
-   can share the jam with.
+   can share the jam with: keep the palette's three heaviest within the rule
+   (`any_three_jam_effects_fit` in `cycle_table.rs`'s tests), so that no pick is refused.
 
 5. **Build and verify** (the image must stay within the 480 KB BOOT_SRAM limit):
    ```bash
@@ -1374,6 +1418,410 @@ load_report_task (every 1 s): defmt level and load lines; Status numbers
 
 Rig changes never happen inside the callback; parameter changes go through the
 player (`set_corner_param` for jam edits, `set_macro` for rig knobs).
+
+---
+
+## The Pedalboard (Three Pedals in a Row)
+
+`examples/pedalboard.rs` is a second firmware for the same pedal, built on one rule:
+what you see is what you hear. The panel's three columns are three pedals, in the
+order the guitar passes through them, and nothing is out of sight: no pages, no
+saved sounds, no modes, no knob waiting to be caught.
+
+| Column | Toggle up | Toggle middle | Toggle down | Lower knob | Top knob |
+|--------|-----------|---------------|-------------|------------|----------|
+| Left, dirt (T1, K4, K1) | Distortion | Bitcrusher | Auto-wah | Drive, crush or sensitivity | Tone, downsample or wah frequency |
+| Middle, motion (T2, K5, K2) | Chorus | Phaser | Tremolo | Amount (fully left: off) | Speed |
+| Right, space (T3, K6, K3) | Delay | Delay into plate | Harmonic habitat | Mix | Delay time, or how far the habitat's tail rings on the notes played |
+
+| Control | Does |
+|---------|------|
+| Left footswitch | Dirt on/off. LED 1 is lit while it is on |
+| Right footswitch | Space on/off. LED 2 is lit while it is on. Turned off, the echoes and the reverb ring out |
+| Both footswitches together | Motion on/off. While it sounds, both LEDs blip in time with its speed knob |
+| Motion's lower knob | Fully left is off whatever the footswitches say: off below 3% of the knob's travel, on from 5% |
+| A toggle | Followed once it has rested 50 ms in a position, so a flip from up to down never plays the middle |
+| Both footswitches held at power-on | The USB bootloader (DFU), for a firmware update |
+
+It powers on with all three pedals on. Against `sonido_pedal` it has no rig
+list, jam, A/B morph, routings or tap tempo, plays no rigs from the editor, and one
+column plays one of its three effects at a time. It never reads or writes the QSPI
+flash, so the jam, the bank rigs and the last-played rig that `sonido_pedal` saved
+are still there when that firmware is flashed back. Over USB it answers `Hello`,
+`Status` (CPU load) and `Bootloader` (`sonido pedal update` works); every rig
+request gets `Unsupported`.
+
+### Where the Code Is
+
+| Part | File |
+|------|------|
+| What each toggle position is and where each knob takes each parameter (`COLUMNS`), and the `Board` that plays it | `crates/sonido-platform/src/board.rs` |
+| The measured level trims (generated) | `crates/sonido-platform/src/board_trims.rs` |
+| The generator for those trims | `crates/sonido-platform/examples/board_trims.rs` |
+| The level tests and the tables below | `crates/sonido-platform/tests/board_levels.rs` |
+| The footswitches read into stomps (`Feet`), which pedals they have switched on (`Switched`) and what the two LEDs show (`Lights`) | `crates/sonido-platform/src/board_feet.rs` |
+| The same, joined up as the firmware's control tick joins them, from the switches to the LEDs | `crates/sonido-platform/tests/board_feet.rs` |
+| The hardware around it: audio callback, panel, LEDs, USB, and the task that resets a reverb stopped in mid-tail | `crates/sonido-daisy/examples/pedalboard.rs` |
+
+The firmware reads the panel into a `board::Panel` at 100 Hz and hands every
+32-sample block to `Board::process`; the host-side tests drive the same `Board`, so
+what they measure is what the pedal plays.
+
+All nine effects are built once at power-on and stay loaded. Flipping a toggle or
+stomping a switch crossfades the pedal going out with the one coming in over 5 ms
+(`SmoothedParam::fast`), so the sound never drops. A dirt or motion pedal that has
+faded out runs on silence for another 0.1 s, so that what its filters and delay
+lines hold drains and it comes back clean, and then stops. The space pedals have
+their gate on the input instead: turned off, they stop hearing the guitar, ring
+out, and stop running after 1.5 s of silence.
+
+A toggle's two contacts read as the middle position while its lever travels
+between up and down. The board follows a toggle only once it has rested 50 ms in
+a position (`TOGGLE_SETTLE_S`), so a flip from up to down never plays the pedal in
+the middle. The two reverbs never play together, and a pedal coming in waits for
+room in the CPU rule: see [CPU and Size](#cpu-and-size).
+
+### Footswitches and Lights
+
+Three pedals share two footswitches: the left one is the dirt, the right one the
+space, and both pressed together are the motion pedal in the middle
+(`sonido_platform::board_feet`; the firmware's control tick runs it every 10 ms).
+
+- **A stomp acts when the foot comes off.** One switch pressed and let go
+  switches its pedal at the tick it is let go, however long it was held. No timer
+  decides anything, so nothing is added between the foot and the sound.
+- **Both down together at any point of a press are the motion pedal.** It makes no
+  difference which went down first, how far apart, or which comes up first: the
+  motion pedal switches at the tick the second one is let go, and neither the dirt
+  nor the space changes. A foot resting on one switch and a tap on the other is
+  therefore also a stomp on both.
+- **Contact chatter**: a switch's reading is believed only once the switch has kept
+  its state 30 ms (`BOUNCE_TICKS`). After a switch closes, an open reading within
+  30 ms is not a release; after it opens, a closed reading within 30 ms is not a
+  new press. Nothing waits on that: a switch that has been down 30 ms is let go at
+  the first tick it reads open. Only a press shorter than 30 ms counts when its 30
+  ms are up.
+- **Switches held at power-on** (the bootloader's chord, or one foot on the pedal)
+  are not a press, and letting them go is not a stomp.
+- **The motion pedal's switch is over its knob**: switched off it is off wherever
+  the knob is, and switched on it is still off with the knob fully left.
+
+Each LED shows the pedal over its footswitch: lit while it is on. While the motion
+pedal sounds, both LEDs blip together in time with its speed knob: a lit LED winks
+off and a dark one flashes on. The blip is a tenth of the blink's period, 30 to 60
+ms, so an LED whose pedal is on is lit nine tenths of the time and one whose pedal
+is off is dark nine tenths of the time: the dirt off and the space on reads as the
+left LED dark with short flashes and the right one lit with short gaps. Still LEDs
+mean the motion pedal is off. The blink keeps between one and three a second: the
+sweep's own rate, doubled until it is at least one a second or halved until it is
+at most three (`blink_hz`). It shows the sweep's rate, not where the sweep is. A
+blink starts with its blip, so the LEDs answer a stomp on both as the feet come
+off.
+
+| Motion pedal | Speed knob | Sweep | Blink | Blip | Lit, pedal on | Lit, pedal off |
+|--------------|------------|------:|------:|-----:|--------------:|---------------:|
+| Chorus | Fully left | 0.15 Hz | 1.2 Hz (8 to a sweep) | 60 ms | 92.8% | 7.2% |
+| Chorus | Fully right | 4 Hz | 2 Hz (every second sweep) | 50 ms | 90.0% | 10.0% |
+| Phaser | Fully left | 0.1 Hz | 1.6 Hz (16 to a sweep) | 60 ms | 90.4% | 9.6% |
+| Phaser | Fully right | 5 Hz | 2.5 Hz (every second sweep) | 40 ms | 90.0% | 10.0% |
+| Tremolo | Fully left | 1.5 Hz | 1.5 Hz | 60 ms | 91.0% | 9.0% |
+| Tremolo | Fully right | 12 Hz | 3 Hz (every fourth sweep) | 30 ms | 91.0% | 9.0% |
+
+Counted in control ticks through the `Board`, `Feet`, `Switched` and `Lights` the
+firmware runs (`cargo test -p sonido-platform --test board_feet -- --ignored
+--nocapture`). The LEDs themselves are plain on/off pins, set every 10 ms by
+`hothouse_control_task` on a clock of its own, so on the pedal a blip can show up
+to 10 ms shorter or longer than the table says.
+
+### What Each Knob Sets
+
+Fully left · noon · fully right. A knob may move more than one parameter.
+
+| Position | Lower knob | Top knob | Held |
+|----------|------------|----------|------|
+| Distortion | Drive 20 · 30 · 40 dB | Tone −12 · +1.5 · +12 dB | Soft clip, fully wet |
+| Bitcrusher | Bit depth 10 · 7 · 5 | Downsample 1 · 4 · 32 | Fully wet, no jitter |
+| Auto-wah | Sensitivity 0 · 50 · 100% | Base frequency 300 · 450 · 1000 Hz | Q 5, auto mode |
+| Chorus | Mix 0 · 50 · 50% with depth 20 · 60 · 100% | Rate 0.15 · 0.8 · 4 Hz | Two voices, no feedback |
+| Phaser | Mix 0 · 50 · 50% with feedback 0 · 30 · 75% | Rate 0.1 · 0.45 · 5 Hz | Four stages, depth 70% |
+| Tremolo | Depth 0 · 50 · 100% | Rate 1.5 · 5 · 12 Hz | Sine |
+| Delay | Mix 0 · 35 · 70% | Time 40 · 380 · 1000 ms with feedback 10 · 35 · 55% | Tone 6 kHz |
+| Delay into plate | Delay mix 0 · 35 · 70% with plate mix 0 · 25 · 50% | As the delay | Plate decay 2 s |
+| Harmonic habitat | Mix 0 · 35 · 100% | Harmonicity 0 · 50 · 100% (0 · 6 · 12 dB of lift) | Decay 72%, tracking 100%, Open Fifth |
+
+The plate alone, with its length (0.5 · 2 · 8 s) on the top knob, was the space
+column's bottom position before the habitat. It is kept beside the table as
+`board::PLATE_ALONE`: to have it back there with the habitat in the middle, in
+place of the delay into the plate, put the two entries there in `COLUMNS` and
+regenerate the trims.
+
+Why these ends:
+
+- **Drive starts at 20 dB.** The dirt has a footswitch, so its knob spends no travel
+  on clean: at 20 dB the peaks of a guitar at the nominal level reach the clipper.
+  The output's crest factor (peak over RMS; the dry strum's is 14.4 dB) is 12.4 dB
+  with the knob fully left, 7.7 dB at noon and 3.9 dB fully right. 40 dB is the
+  kernel's limit. Published gains run higher: a Tube Screamer's drive stage goes
+  from 12× to 118× (21.6 to 41.4 dB) and a RAT's to a nominal 67 dB.
+- **The crusher starts at 10 bits.** A guitar peaking at −20 dBFS spans 200 steps of
+  a 12-bit quantizer, which nobody hears; at 10 bits it spans 50.
+- **The delay's repeats follow its time.** The panel has no knob for them: a slap
+  and a faint second echo at 40 ms (feedback 10%), five echoes within 40 dB of the
+  first at noon, eight at one second. An MXR Carbon Copy runs from 20 to 600 ms.
+- **The auto-wah's sensitivity is scaled for a guitar** (a kernel change: at 50% a
+  pick at −20 dBFS just opens the filter to 2 kHz; before, it moved the filter about
+  90 Hz). Set it to the pickups: lower for hot humbuckers, higher for weak ones. A
+  Cry Baby sweeps 450 Hz to 1.6 kHz.
+- **The chorus tops out at 4 Hz.** A Boss CE-2's rate reaches 3.5 Hz and it mixes
+  dry and wet equally, as the amount knob does from noon up.
+- **The phaser is four stages at an even mix from noon up**, as an MXR Phase 90 is;
+  the right half of the amount knob adds feedback.
+- **The habitat is a plain reverb with its top knob fully left**, as long as the
+  plate in the middle position: 1.9 s to fall 60 dB, both measured the same way
+  (an EMT 140's reverb time runs from 0.5 to 5.5 s). The space column has no knob
+  for a reverb's length.
+- **The top knob brings in the habitat's tuned peaks**: up to eight peaks on the
+  tail, one on each note the effect finds in the playing, chords included. The
+  lift is 12 dB times harmonicity times tracking, so tracking is held at 100% and
+  the knob is the harmonicity: 6 dB of lift at noon, 12 dB fully right. The effect
+  takes three quarters of the added level back, so fully right the played notes
+  come up 3 dB and the rest of the tail goes down 7.
+  [What it follows](#the-habitats-harmony) is measured below.
+
+The tremolo's range (1.5 to 12 Hz) was chosen without a published figure to hold it
+against.
+
+Sources read for the figures above: ElectroSmash's circuit analyses of the
+[Boss CE-2](https://www.electrosmash.com/boss-ce-2-analysis),
+[MXR Phase 90](https://www.electrosmash.com/mxr-phase90),
+[Tube Screamer](https://www.electrosmash.com/tube-screamer-analysis),
+[ProCo RAT](https://www.electrosmash.com/proco-rat) and
+[Cry Baby GCB-95](https://www.electrosmash.com/crybaby-gcb-95); a retailer's
+[Carbon Copy specifications](https://www.zzounds.com/item--MXRCC); Universal Audio's
+[EMT 140 manual](https://help.uaudio.com/hc/en-us/articles/33030978351892-EMT-140-Plate-Reverb-Manual);
+and Elliott Sound Products' [measurements of guitar output voltage](https://www.sound-au.com/articles/guitar-voltage.htm).
+
+### Levels
+
+A pedal with two knobs has no level knob, so the board holds the level itself: in
+every toggle position, wherever its two knobs are, a pedal plays at the loudness of
+the dry guitar (integrated LUFS, ITU-R BS.1770-4, against the test guitar at the
+level contract's −20 dBFS peaks, in the steady state). `board_trims::TRIMS` is a
+measured correction on each position's output parameter at 5 × 5 settings of its
+two knobs, interpolated between them. Before the trims the distortion's loudness
+ran from 4.3 dB under the dry guitar to 4.6 dB over it across its two knobs, the
+habitat's fully wet tail sat 2.0 to 4.7 dB under it, and the tremolo came on 2 dB
+loud at the first touch of its knob.
+
+Regenerate the trims after changing a sweep in `COLUMNS` or the sound of one of
+the nine effects (a second run changes nothing):
+
+```bash
+cargo run -p sonido-platform --example board_trims --release
+```
+
+`tests/board_levels.rs` holds every position to ±1.5 dB. The quick tests run with
+`cargo test`; the thorough ones, and the tables this section quotes, with:
+
+```bash
+cargo test -p sonido-platform --release --test board_levels -- --ignored --nocapture
+```
+
+Measured 2026-12-30, on the host (nobody has measured the pedal's own output):
+
+| Position | Largest level error over a 9 × 9 grid of both knobs |
+|----------|----:|
+| Distortion | 0.2 dB |
+| Bitcrusher | 0.4 dB |
+| Auto-wah | 1.4 dB |
+| Chorus | 0.5 dB |
+| Phaser | 0.6 dB |
+| Tremolo | 0.5 dB |
+| Delay | 0.7 dB |
+| Delay into plate | 0.6 dB |
+| Harmonic habitat | 0.5 dB |
+
+The dirt and motion positions are fitted on the strummed chord, the space positions
+on the mean of the strum, a single-note line and palm mutes
+(`sonido_analysis::signals`), because one repeating chord combs against its own
+echoes. What the trims cannot hold, with both knobs at noon:
+
+| What is played | Distortion | Auto-wah | Phaser | Every other position |
+|----------------|-----------:|---------:|-------:|---------------------:|
+| Strum, single notes, palm mutes at −20 dBFS peaks | +0.0, −0.2, −2.2 dB | +0.0, +3.2, −1.2 dB | +0.0, −0.3, +3.0 dB | within 1.3 dB |
+| The same 12 dB quieter (−32 dBFS: weak pickups, soft playing) | +2.2, +2.7, +1.7 dB | +1.8, +7.5, −0.0 dB | as above | within 1.3 dB |
+| The same 12 dB hotter (−8 dBFS: hot humbuckers played hard) | −6.8, −8.5, −10.0 dB | −0.6, +2.0, −1.4 dB | as above | within 1.3 dB |
+
+- **The distortion compresses.** Its output barely moves with the input, so against
+  a dry guitar that gets 12 dB louder it falls 7 to 10 dB behind at noon (3 dB with
+  the drive fully left, 10 dB fully right), and it comes on up to 6 dB louder than a
+  guitar 12 dB quieter. With no level knob that cannot be trimmed by ear: the level
+  is right for a guitar that peaks near −20 dBFS, the level measured on a Hothouse.
+  Published figures put a hot bridge humbucker about 6 dB over a single-coil
+  (850 mV against 400 to 450 mV peak on a chord).
+- **The auto-wah is a resonant peak.** Single notes near its frequency come out 2 to
+  7.5 dB louder than dry; a strummed chord does not.
+- **The phaser lifts palm-muted low strings 3 dB.**
+- **The habitat holds its loudness as the harmony comes up.** Fully wet, the
+  output with the harmony knob fully right is within 0.5 dB of the knob fully
+  left on a held note, the line, the strum and the mutes: the knob changes which
+  notes the tail is made of, and the trims take up the 3 dB the tail gains.
+
+Headroom: `Board::process` ends in a soft limiter, untouched below −0.9 dBFS and
+rounded off above it, so nothing reaches the converter's clip at 0 dBFS. At the
+nominal level, with every knob of every one of the 27 boards fully right, the
+highest output peak is −12.9 dBFS (auto-wah, tremolo and delay into plate, on
+single notes). With a guitar at −8 dBFS and every knob at noon it is −1.0 dBFS
+(the same board), still under the limiter. With every knob fully right that
+board reaches into the limiter and comes out at −0.9 dBFS.
+
+Hiss: the distortion's gain on noise at −80 dBFS with no guitar playing is −2.6 dB
+with the drive fully left, −0.5 dB at noon and +4.8 dB fully right (the kernel
+makes up for drive with `1/√drive`). The bitcrusher gates noise that low to silence
+at every crush setting, and with it the tail of a decaying note.
+
+### The Habitat's Harmony
+
+The effect listens to the guitar through 53 narrow filters a semitone apart, C2
+to E6, and puts a tuned peak on the tail at each note it finds, up to eight at
+once. `docs/EFFECTS_REFERENCE.md` (harmonic_habitat) has the method. What the
+knob fully right does, measured on the effect as the board sets it, fully wet,
+against the knob fully left (`cargo test -p sonido-effects --release --test
+habitat_follow -- --ignored --nocapture`). The guitar is simulated; "out of the
+rest" is how far the played notes stand above everything else in the tail.
+
+| What is played | Played notes | Rest of the tail | Out of the rest | The tracker before |
+|----------------|-------------:|-----------------:|----------------:|-------------------:|
+| 12 chords, open and barre, major and minor, clean at −20 dBFS peaks | +3.1 dB | −6.9 dB | 10.1 dB | −0.9 dB |
+| The same at −25 dBFS peaks (a weaker pickup) | +3.1 dB | −7.1 dB | 10.2 dB | −0.9 dB |
+| The same through the distortion at noon, −20 / −25 dBFS | +3.1 dB | −6.4 / −7.1 dB | 9.6 / 10.2 dB | −1.3 / −1.1 dB |
+| The same through the chorus at noon | +2.9 dB | −6.3 dB | 9.2 dB | −0.7 dB |
+| Em, C, G, D, a chord every 1.2 s, clean | +3.1 dB | −6.6 dB | 9.7 dB | −1.1 dB |
+| A line E4 to E5, a note every 0.23 s, clean | +3.3 dB | −3.7 dB | 7.0 dB | +0.2 dB |
+| Palm mutes on E2 and B2, clean | +4.4 dB | −1.2 dB | 5.6 dB | −0.6 dB |
+
+The lowest any single note of the 12 chords comes up is +2.4 dB clean at −20
+dBFS, +1.8 at −25, +1.2 and +2.5 through the distortion, and +0.4 through the
+chorus.
+
+How soon, from the effect's own peaks (`where_the_peaks_sit`), clean at −20
+dBFS: peaks on three of a chord's notes pass 6 dB of lift 99 ms after the strum
+on average and 155 ms for the slowest of the 12 chords; 123 ms after a chord
+change (171 ms for the slowest); a line's note has its peak after 24 ms (84 ms).
+At −25 dBFS and through the distortion the chords take 93 to 94 ms (122 to 130
+ms), through the chorus 110 ms (188 ms).
+
+How often a peak sits on a note that is not being played: over the 12 chords,
+0.2 to 0.5% of all the lift given. After a chord change 5 to 10% is on notes of
+the chord before, fading with the effect's memory (65%: a 0.8 s time constant).
+In the line 75% is on the line's earlier notes for the same reason, and none on
+a note that was never played. Under a lone held note a third of the lift is on
+the Mode's intervals (Open Fifth: the fifth and the octaves above the note).
+
+Where it follows less well: palm mutes (3 to 14% of the lift on notes outside E
+and B, and a wrong note a semitone under a played one comes up as much as the
+played notes), and a new note a semitone from a note of the chord before, which
+takes up to half a second (the B2 of G after C). Mains hum alone, 60 Hz and
+seven harmonics at up to −50 dBFS peak, got no peak, clean or through the
+distortion at full drive.
+
+Through the board the output's loudness stays where it was (`report`): with the
+knob fully right it is within 0.5 dB of the knob fully left on a held note, the
+line, the strum and the mutes.
+
+### CPU and Size
+
+By `cycle_table`: each effect's measured worst block plus 400 cycles a node,
+against the 320,000 cycles in a block, of which a rig is allowed 80%.
+
+| What runs | Cycles | Share of a block |
+|-----------|-------:|-----------------:|
+| Distortion, chorus and habitat: the heaviest three pedals | 187,200 | 58.5% |
+| The same, with the delay's echoes ringing out beside them | 221,600 | 69.2% |
+| Distortion, chorus, delay and plate | 180,600 | 56.4% |
+| Distortion, chorus, delay, plate and habitat, which the board never runs | 295,000 | 92.2% |
+
+The board keeps its own sum inside the 80% (`Board::load_cycles`) in two ways.
+
+- **The two reverbs take turns.** When one is picked while the other still rings,
+  the other's tail fades out instead of ringing out, and the one picked comes in
+  once it has stopped. This is so with any dirt and motion pedals, also where both
+  reverbs would have fitted.
+- **A pedal coming in waits for room.** Several flips at the same moment each
+  leave a pedal fading out beside the one coming in; a pedal that does not fit
+  yet comes in when one has stopped, under 0.2 s later (a pedal going out fades
+  for about 70 ms and drains for 100).
+
+What a flip of the space toggle does, with the distortion and the chorus on
+(`report`):
+
+| Flip | Load | What happens |
+|------|------|--------------|
+| Delay into plate to habitat | 56.4%, then 69.2% | The board follows the toggle after 50 ms. The plate's tail fades out over the next 70 ms, the habitat comes in 120 ms after the flip, and the delay's echoes ring on into it |
+| Habitat to delay into plate | 58.5%, 69.2%, then 56.4% | The delay comes in after 50 ms, the habitat's tail fades out, and the plate comes in 120 ms after the flip |
+| Delay to habitat | 33.5%, then 69.2% | Nothing is cut: the echoes ring out beside the habitat |
+| Habitat to delay | 58.5%, then 69.2% | Nothing is cut: the habitat rings out beside the delay |
+
+In 20,000 control ticks of random flips and stomps, a change every 30 ms on
+average, the sum peaked at 79.4% (`report`); `the_load_never_passes_the_cpu_rule`
+holds it under 80% in `cargo test`, with resets coming back late.
+
+A reverb stopped in mid-tail still holds that tail. Resetting it zeroes its delay
+lines, about 100 KB in SDRAM, which is too slow for the audio callback. So the
+board hands the effect out (`Board::take_dirty`), the firmware's `cleaner_task`
+resets it in thread mode, where the audio callback simply interrupts it, and the
+board takes it back (`Board::give_clean`). Meanwhile it plays without that reverb,
+and a reverb that is not back yet does not come in.
+
+The image is 401,632 of the 491,520 bytes the bootloader copies. On the pedal, the
+load is in the defmt log once a second and in the USB `Status` reply, as for
+`sonido_pedal`.
+
+### Build and Flash
+
+```bash
+cd crates/sonido-daisy
+cargo objcopy --example pedalboard --release --features alloc,platform -- -O binary pedalboard.bin
+dfu-util -a 0 -s 0x90040000:leave -D pedalboard.bin
+```
+
+Hold both footswitches while powering on to reach the bootloader, or, with either
+firmware running, `sonido pedal update pedalboard.bin`. Flash `sonido_pedal.bin`
+the same way to go back; its saved state is untouched.
+
+### Not Yet Checked on Hardware
+
+Everything in this section is built, linted and measured on the host. As of
+2027-01-01 nobody has flashed `pedalboard` or heard it. What only the pedal can
+show:
+
+- Whether the ranges sound right, and whether a toggle flip or a stomp is silent.
+- The real CPU load. The habitat's figure in the cost table (114,000 cycles) was
+  measured on the Seed before it followed chords, and `bench_kernels` has not
+  been run on the new one. Counted on a desktop under valgrind, on six-note
+  chords changing every 0.6 s, the new effect runs 52,600 x86-64 instructions a
+  block on average and 54,400 in its heaviest block, where the old one ran
+  72,100 in every block. Finding the notes is spread over four blocks, and a
+  peak's filter is designed again only when the peak moves, with two short
+  polynomials and one division. Instructions on a desktop are not cycles on the
+  Seed: the pedal has to say.
+- Whether the habitat's tail sounds like the chord. Every figure above is from a
+  simulated guitar: real strings drift in pitch after the pick, buzz and ring
+  in sympathy, and a single-coil hums.
+- How long a reverb's reset takes in thread mode, and so how soon after being cut
+  a reverb can come back. Flipping between the two reverbs and straight back is
+  the case to try.
+- Whether a toggle's lever crosses the middle in under 50 ms. If a flip from up to
+  down sounds the middle pedal, raise `TOGGLE_SETTLE_S`.
+- Whether the motion knob's left stop reads under 3% (if the motion pedal will not
+  switch off, `hothouse_diag` shows the knob's reading).
+- Whether one foot lands both footswitches so that they are down together, and
+  whether a stomp that acts as the foot comes off feels right under the foot.
+- Whether 30 ms covers the footswitches' contact chatter (`BOUNCE_TICKS`). If one
+  stomp ever switches a pedal on and straight off again, raise it.
+- Whether the LEDs' blips read at a glance: a 30 to 60 ms gap in a lit LED is the
+  one to look at, above all in daylight. `WINK_MIN_TICKS`, `WINK_MAX_TICKS` and
+  `BLINK_HZ` set it.
 
 ---
 
@@ -1615,7 +2063,10 @@ plus `NODE_OVERHEAD_CYCLES` (400) per node, and the total must stay within
 | Preamp → Wah → Distortion → Chorus | ~25 KB | 38.6% | yes |
 | Preamp → Distortion → Chorus → Delay(2s) | ~801 KB | 41.8% | yes |
 | Preamp → Tape → Flanger → Delay(2s) | ~788 KB | 58.3% | yes |
-| Distortion → Reverb → Ringmod (the heaviest jams) | ~119 KB | 79.4% | yes |
+| Distortion → Delay → Plate reverb (a jam) | ~883 KB | 46.6% | yes |
+| Plate reverb × 3 (the heaviest jam the pick knobs can make) | ~319 KB | 68.8% | yes |
+| Distortion → Reverb → Ringmod (the hall beside two light effects) | ~119 KB | 79.4% | yes |
+| Distortion → Delay → Reverb (the hall: refused, which is why the jam offers the plate) | ~895 KB | 85.7% | no |
 | Compressor → Distortion → Reverb | ~119 KB | 89.4% | no |
 | Preamp → Distortion → Chorus → Delay → Reverb | ~919 KB | 103.8% | no |
 | Reverb, Reverb | ~237 KB | 124.0% | no |
@@ -1713,8 +2164,9 @@ Pins come from the `hothouse_pins!` macro; the `ControlId` indices are the ones
 The C++ HothouseExamples enter DFU when FOOTSWITCH_1 is held for 2 seconds
 (`CheckResetToBootloader()`). `sonido_pedal.rs` keeps the bootloader off the
 footswitches during play: hold both footswitches while powering on, or send the
-USB rig link's `Bootloader` request (`sonido pedal update`). `grid_pedal.rs` takes
-the same power-on gesture (`sonido_patch::controls::power_on`). Both call
+USB rig link's `Bootloader` request (`sonido pedal update`). `pedalboard.rs` takes
+both, and `grid_pedal.rs` the power-on gesture (`sonido_patch::controls::power_on`).
+All three call
 `sonido_daisy::bootloader::enter_daisy_bootloader()`, which writes the
 bootloader's infinite-timeout word to backup SRAM and resets, so the bootloader
 stays in DFU mode until firmware is flashed. After the first flash, you do not

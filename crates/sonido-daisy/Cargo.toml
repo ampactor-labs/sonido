@@ -14,7 +14,7 @@ sonido-patch = { path = "../sonido-patch", features = ["std"] }
 [features]
 ## Enables `Adapter`/`DirectPolicy` re-exports, `adc_to_param`, and DSP-dependent library modules.
 ## Required by the examples that use these modules (graph_audio_test, qspi_test,
-## single_reverb, single_delay, single_effect, sonido_pedal — see `required-features` below).
+## single_reverb, single_delay, single_effect, sonido_pedal, pedalboard — see `required-features` below).
 ## Not needed for the others (blinky, passthrough, bench_kernels, hothouse_diag, ...).
 alloc = []
 ## Enables `HothousePlatform` (`PlatformController` impl backed by `ControlBuffer`).
@@ -66,6 +66,10 @@ required-features = ["alloc"]
 
 [[example]]
 name = "sonido_pedal"
+required-features = ["alloc", "platform"]
+
+[[example]]
+name = "pedalboard"
 required-features = ["alloc", "platform"]
 
 [[example]]
