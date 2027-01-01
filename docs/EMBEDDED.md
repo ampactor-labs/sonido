@@ -1436,13 +1436,14 @@ saved sounds, no modes, no knob waiting to be caught.
 
 | Control | Does |
 |---------|------|
-| Left footswitch | Dirt on/off, as the switch goes down. LED 1 is lit while it is on |
+| Left footswitch | Dirt on/off. LED 1 is lit while it is on |
 | Right footswitch | Space on/off. LED 2 is lit while it is on. Turned off, the echoes and the reverb ring out |
-| Motion's lower knob | The motion pedal has no switch: it is off below 3% of the knob's travel and on from 5% |
+| Both footswitches together | Motion on/off. While it sounds, both LEDs blip in time with its speed knob |
+| Motion's lower knob | Fully left is off whatever the footswitches say: off below 3% of the knob's travel, on from 5% |
 | A toggle | Followed once it has rested 50 ms in a position, so a flip from up to down never plays the middle |
 | Both footswitches held at power-on | The USB bootloader (DFU), for a firmware update |
 
-It powers on with the dirt and the space on. Against `sonido_pedal` it has no rig
+It powers on with all three pedals on. Against `sonido_pedal` it has no rig
 list, jam, A/B morph, routings or tap tempo, plays no rigs from the editor, and one
 column plays one of its three effects at a time. It never reads or writes the QSPI
 flash, so the jam, the bank rigs and the last-played rig that `sonido_pedal` saved
@@ -1458,6 +1459,8 @@ request gets `Unsupported`.
 | The measured level trims (generated) | `crates/sonido-platform/src/board_trims.rs` |
 | The generator for those trims | `crates/sonido-platform/examples/board_trims.rs` |
 | The level tests and the tables below | `crates/sonido-platform/tests/board_levels.rs` |
+| The footswitches read into stomps (`Feet`), which pedals they have switched on (`Switched`) and what the two LEDs show (`Lights`) | `crates/sonido-platform/src/board_feet.rs` |
+| The same, joined up as the firmware's control tick joins them, from the switches to the LEDs | `crates/sonido-platform/tests/board_feet.rs` |
 | The hardware around it: audio callback, panel, LEDs, USB, and the task that resets a reverb stopped in mid-tail | `crates/sonido-daisy/examples/pedalboard.rs` |
 
 The firmware reads the panel into a `board::Panel` at 100 Hz and hands every
@@ -1477,6 +1480,51 @@ between up and down. The board follows a toggle only once it has rested 50 ms in
 a position (`TOGGLE_SETTLE_S`), so a flip from up to down never plays the pedal in
 the middle. The two reverbs never play together, and a pedal coming in waits for
 room in the CPU rule: see [CPU and Size](#cpu-and-size).
+
+### Footswitches and Lights
+
+Three pedals share two footswitches: the left one is the dirt, the right one the
+space, and both stomped together are the motion pedal in the middle
+(`sonido_platform::board_feet`; the firmware's control tick runs it every 10 ms).
+
+- **A stomp on one switch waits 50 ms for the other** (`STOMP_WINDOW_TICKS`). If
+  the other goes down inside that time, whichever landed first, the two are one
+  stomp on both, and the motion pedal switches at the tick the second one lands.
+  If not, the single stomp acts when the 50 ms are up. Before there was a stomp on
+  both, a single stomp acted as the switch went down.
+- **A switch that is already held does not make a stomp on the other a stomp on
+  both.** A foot resting on one switch leaves the other working alone.
+- **A switch has to be up 30 ms before its next press counts** (`RELEASE_TICKS`),
+  so a bouncing contact stomps once, and switches held at power-on (the
+  bootloader) are not a stomp.
+- **The motion pedal's switch is over its knob**: switched off it is off wherever
+  the knob is, and switched on it is still off with the knob fully left.
+
+Each LED shows the pedal over its footswitch: lit while it is on. While the motion
+pedal sounds, both LEDs blip together in time with its speed knob: a lit LED winks
+off and a dark one flashes on. The blip is a tenth of the blink's period, 30 to 60
+ms, so an LED whose pedal is on is lit nine tenths of the time and one whose pedal
+is off is dark nine tenths of the time: the dirt off and the space on reads as the
+left LED dark with short flashes and the right one lit with short gaps. Still LEDs
+mean the motion pedal is off. The blink keeps between one and three a second: the
+sweep's own rate, doubled until it is at least one a second or halved until it is
+at most three (`blink_hz`). It shows the sweep's rate, not where the sweep is. A
+blink starts with its blip, so the LEDs answer a stomp on both at once.
+
+| Motion pedal | Speed knob | Sweep | Blink | Blip | Lit, pedal on | Lit, pedal off |
+|--------------|------------|------:|------:|-----:|--------------:|---------------:|
+| Chorus | Fully left | 0.15 Hz | 1.2 Hz (8 to a sweep) | 60 ms | 92.8% | 7.2% |
+| Chorus | Fully right | 4 Hz | 2 Hz (every second sweep) | 50 ms | 90.0% | 10.0% |
+| Phaser | Fully left | 0.1 Hz | 1.6 Hz (16 to a sweep) | 60 ms | 90.4% | 9.6% |
+| Phaser | Fully right | 5 Hz | 2.5 Hz (every second sweep) | 40 ms | 90.0% | 10.0% |
+| Tremolo | Fully left | 1.5 Hz | 1.5 Hz | 60 ms | 91.0% | 9.0% |
+| Tremolo | Fully right | 12 Hz | 3 Hz (every fourth sweep) | 30 ms | 91.0% | 9.0% |
+
+Counted in control ticks through the `Board`, `Feet`, `Switched` and `Lights` the
+firmware runs (`cargo test -p sonido-platform --test board_feet -- --ignored
+--nocapture`). The LEDs themselves are plain on/off pins, set every 10 ms by
+`hothouse_control_task` on a clock of its own, so on the pedal a blip can show up
+to 10 ms shorter or longer than the table says.
 
 ### What Each Knob Sets
 
@@ -1718,7 +1766,7 @@ resets it in thread mode, where the audio callback simply interrupts it, and the
 board takes it back (`Board::give_clean`). Meanwhile it plays without that reverb,
 and a reverb that is not back yet does not come in.
 
-The image is 400,752 of the 491,520 bytes the bootloader copies. On the pedal, the
+The image is 401,776 of the 491,520 bytes the bootloader copies. On the pedal, the
 load is in the defmt log once a second and in the USB `Status` reply, as for
 `sonido_pedal`.
 
@@ -1737,7 +1785,7 @@ the same way to go back; its saved state is untouched.
 ### Not Yet Checked on Hardware
 
 Everything in this section is built, linted and measured on the host. As of
-2026-12-31 nobody has flashed `pedalboard` or heard it. What only the pedal can
+2027-01-01 nobody has flashed `pedalboard` or heard it. What only the pedal can
 show:
 
 - Whether the ranges sound right, and whether a toggle flip or a stomp is silent.
@@ -1760,7 +1808,13 @@ show:
   down sounds the middle pedal, raise `TOGGLE_SETTLE_S`.
 - Whether the motion knob's left stop reads under 3% (if the motion pedal will not
   switch off, `hothouse_diag` shows the knob's reading).
-- The footswitches' 30 ms debounce.
+- The footswitches' 30 ms debounce, and whether one foot lands both switches
+  within 50 ms of each other. If a stomp on both flips the dirt and the space
+  instead of the motion, raise `STOMP_WINDOW_TICKS`; if single stomps feel late,
+  lower it.
+- Whether the LEDs' blips read at a glance: a 30 to 60 ms gap in a lit LED is the
+  one to look at, above all in daylight. `WINK_MIN_TICKS`, `WINK_MAX_TICKS` and
+  `BLINK_HZ` set it.
 
 ---
 
